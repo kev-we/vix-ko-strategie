@@ -52,18 +52,21 @@ def test_savings_plan_respects_backtest_start():
 # ------------------------------------------------------- Kauf und Gebühr
 
 
-def test_savings_plan_buys_at_open_minus_fee():
+def test_savings_plan_buys_at_open_minus_fee_and_spread():
     prices = make_prices(["2024-01-02", "2024-01-03"], opens=[100, 120])
-    params = StrategyParams(monthly_savings=500, fee_per_order=1, backtest_start=date(2024, 1, 1))
+    params = StrategyParams(
+        monthly_savings=500, fee_per_order=1, spread_pct=0.001, backtest_start=date(2024, 1, 1)
+    )
 
     result = baselines.savings_plan(prices, params)
 
+    order_volume = 499 / 1.001  # (500 - Gebühr) / (1 + Spread) = 498.50 USD
     assert result.purchases["price"].iloc[0] == 100  # Open, nicht Close (101)
-    assert result.purchases["units_bought"].iloc[0] == pytest.approx(499 / 100)
-    # Depotwert am 03.01. = 4.99 Anteile * Close 121
-    assert result.daily["value"].iloc[-1] == pytest.approx(4.99 * 121)
+    assert result.purchases["units_bought"].iloc[0] == pytest.approx(order_volume / 100)
+    # Depotwert am 03.01. = Anteile * Close 121
+    assert result.daily["value"].iloc[-1] == pytest.approx(order_volume / 100 * 121)
     assert result.daily["invested"].iloc[-1] == 500
-    assert result.daily["fees"].iloc[-1] == 1
+    assert result.daily["costs"].iloc[-1] == pytest.approx(500 - order_volume)
 
 
 def test_savings_plan_uses_close_when_open_is_placeholder():
@@ -90,7 +93,7 @@ def test_xirr_constant_price_without_fee_is_zero():
     trading_days = pd.bdate_range("2024-01-01", "2024-12-31")
     prices = make_prices(trading_days, opens=[100] * len(trading_days), closes=[100] * len(trading_days))
     prices["open"] = 100.0001  # echter Open-Wert (nicht gleich Close), Kurs praktisch konstant
-    params = StrategyParams(fee_per_order=0, backtest_start=date(2024, 1, 1))
+    params = StrategyParams(fee_per_order=0, spread_pct=0, backtest_start=date(2024, 1, 1))
 
     result = baselines.savings_plan(prices, params)
 
@@ -143,13 +146,16 @@ def test_max_drawdown():
 
 def test_savings_plan_metrics():
     prices = make_prices(["2024-01-02", "2024-02-01"], opens=[100, 100], closes=[100.5, 110])
-    params = StrategyParams(monthly_savings=500, fee_per_order=1, backtest_start=date(2024, 1, 1))
+    params = StrategyParams(
+        monthly_savings=500, fee_per_order=1, spread_pct=0.001, backtest_start=date(2024, 1, 1)
+    )
 
     result = metrics.savings_plan_metrics(baselines.savings_plan(prices, params))
 
-    units = 499 / 100 + 499 / 100
+    order_volume = 499 / 1.001
+    units = 2 * order_volume / 100
     assert result.final_value == pytest.approx(units * 110)
     assert result.total_invested == 1000
-    assert result.total_fees == 2
+    assert result.total_costs == pytest.approx(1000 - 2 * order_volume)
     assert result.profit == pytest.approx(units * 110 - 1000)
     assert result.number_of_purchases == 2

@@ -50,7 +50,7 @@ class PortfolioMetrics:
 
     final_value: float
     total_invested: float
-    total_fees: float
+    total_costs: float  # Ordergebühren + Spread
     profit: float
     xirr: float
     max_drawdown: float
@@ -63,7 +63,7 @@ def savings_plan_metrics(result: SavingsPlanResult) -> PortfolioMetrics:
     return PortfolioMetrics(
         final_value=final_value,
         total_invested=total_invested,
-        total_fees=float(result.daily["fees"].iloc[-1]),
+        total_costs=float(result.daily["costs"].iloc[-1]),
         profit=final_value - total_invested,
         xirr=xirr(result.cashflows),
         max_drawdown=max_drawdown(result.daily["value"]),

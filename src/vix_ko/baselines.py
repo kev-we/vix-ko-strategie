@@ -1,13 +1,14 @@
 """Vergleichs-Strategien (SPEC 9.1). Bisher: Sparplan.
 
 Sparplan: Am ersten Handelstag jedes Monats wird monthly_savings in ^SP500TR investiert
-(abzüglich fee_per_order) und nie verkauft.
+(abzüglich Ordergebühr und Spread, siehe costs.py) und nie verkauft.
 """
 
 from dataclasses import dataclass
 
 import pandas as pd
 
+from vix_ko import costs
 from vix_ko.config import StrategyParams
 
 
@@ -15,8 +16,8 @@ from vix_ko.config import StrategyParams
 class SavingsPlanResult:
     """Ergebnis des Sparplans."""
 
-    daily: pd.DataFrame  # je Handelstag: units, invested, fees, value
-    purchases: pd.DataFrame  # je Kauf: price, price_source, payment, fee, units_bought
+    daily: pd.DataFrame  # je Handelstag: units, invested, costs, value
+    purchases: pd.DataFrame  # je Kauf: price, price_source, payment, fee, spread_cost, units_bought
     cashflows: pd.Series  # Zahlungsströme für XIRR: Einzahlungen negativ, Endwert positiv
     close_fallback_days: int  # Käufe, bei denen statt Open der Close genommen wurde
 
@@ -51,15 +52,16 @@ def savings_plan(total_return_prices: pd.DataFrame, params: StrategyParams) -> S
     purchase_rows = []
     for day in first_trading_days_of_month(prices.index):
         price, price_source = purchase_price(prices, day)
-        amount_invested = params.monthly_savings - params.fee_per_order
+        order = costs.buy_with_cash(params.monthly_savings, params)
         purchase_rows.append(
             {
                 "date": day,
                 "price": price,
                 "price_source": price_source,
                 "payment": params.monthly_savings,
-                "fee": params.fee_per_order,
-                "units_bought": amount_invested / price,
+                "fee": order.fee,
+                "spread_cost": order.spread_cost,
+                "units_bought": order.order_volume / price,
             }
         )
     purchases = pd.DataFrame(purchase_rows).set_index("date")
@@ -68,7 +70,8 @@ def savings_plan(total_return_prices: pd.DataFrame, params: StrategyParams) -> S
     daily = pd.DataFrame(index=prices.index)
     daily["units"] = purchases["units_bought"].reindex(prices.index, fill_value=0).cumsum()
     daily["invested"] = purchases["payment"].reindex(prices.index, fill_value=0).cumsum()
-    daily["fees"] = purchases["fee"].reindex(prices.index, fill_value=0).cumsum()
+    order_costs = purchases["fee"] + purchases["spread_cost"]
+    daily["costs"] = order_costs.reindex(prices.index, fill_value=0).cumsum()
     daily["value"] = daily["units"] * prices["close"]
 
     # Für XIRR: jede Rate ist eine Auszahlung (negativ), der Endwert ein fiktiver Verkauf (positiv)

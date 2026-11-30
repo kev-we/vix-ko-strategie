@@ -58,8 +58,10 @@ Manueller CSV-Upload bleibt als Fallback.
 
 ## 5. Sparplan-Baseline präzisiert (SPEC 9.1, 8) – 30.11.2026
 
-- Je Rate wird `fee_per_order` (1 USD) abgezogen, investiert wird `monthly_savings − fee_per_order`.
-  Kein Spread beim Sparplan.
+- Gleiche Kosten wie die Strategie (`costs.py`): je Rate `fee_per_order` (1 USD) +
+  `spread_pct` (0,1 %) vom Ordervolumen. Investiert wird
+  `Volumen = (monthly_savings − fee_per_order) / (1 + spread_pct)`.
+- Vereinfachung: `^SP500TR` ist ein Index, keine ETF-Kosten (TER) berücksichtigt.
 - Kaufkurs: Open von `^SP500TR` (geprüft: echte Open-Werte, seit 2014 nur 4 Tage mit Open = Close).
   Fehlt der Open oder ist er gleich dem Close (Platzhalter bei Yahoo), wird zum Close gekauft.
   Betrifft im Zeitraum 2014–2026 genau einen Kauftag (01.07.2019); wird in der UI angezeigt.

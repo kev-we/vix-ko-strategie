@@ -251,7 +251,7 @@ with backtest_tab:
     st.caption(
         f"Am ersten Handelstag jedes Monats {params.monthly_savings:,.0f} USD in den S&P 500 "
         f"Total Return (^SP500TR, inkl. Dividenden), abzüglich {params.fee_per_order:g} USD "
-        "Ordergebühr. Kauf zum Eröffnungskurs, nie verkaufen."
+        f"Ordergebühr und {params.spread_pct:.2%} Spread. Kauf zum Eröffnungskurs, nie verkaufen."
     )
     try:
         savings = load_savings_plan(params)
@@ -267,7 +267,7 @@ with backtest_tab:
         card_columns[1].metric(
             "Einzahlungen (USD)", f"{savings_metrics.total_invested:,.0f}",
             help=f"{savings_metrics.number_of_purchases} Raten, davon "
-            f"{savings_metrics.total_fees:,.0f} USD Gebühren",
+            f"{savings_metrics.total_costs:,.0f} USD Kosten (Gebühren + Spread)",
         )
         card_columns[2].metric(
             "Gewinn brutto (USD)", f"{savings_metrics.profit:,.0f}",
@@ -287,7 +287,10 @@ with backtest_tab:
 
         notes = [
             "Brutto-Werte: Steuern werden in Phase 8 ergänzt.",
-            "Alle Beträge in USD, Wechselkurs ignoriert. Kein Spread beim Sparplan.",
+            f"Kosten je Rate wie bei der Strategie: {params.fee_per_order:g} USD Ordergebühr "
+            f"+ {params.spread_pct:.2%} Spread vom Ordervolumen.",
+            "Vereinfachung: Alle Beträge in USD, Wechselkurs ignoriert.",
+            "Vereinfachung: ^SP500TR ist ein Index, keine ETF-Kosten (TER) berücksichtigt.",
         ]
         if savings.close_fallback_days:
             fallback_dates = savings.purchases.index[savings.purchases["price_source"] == "close"]
@@ -303,7 +306,8 @@ with backtest_tab:
                 savings.purchases.rename(
                     columns={
                         "price": "Kurs", "price_source": "Kursart", "payment": "Rate (USD)",
-                        "fee": "Gebühr (USD)", "units_bought": "Anteile",
+                        "fee": "Gebühr (USD)", "spread_cost": "Spread (USD)",
+                        "units_bought": "Anteile",
                     }
                 ),
                 use_container_width=True,
