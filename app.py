@@ -1,6 +1,6 @@
 """Streamlit-Einstieg der VIX-KO-Strategie-App.
 
-Phase 2: Indikatoren (52W-Hoch, Drawdown, VIX + SMA, Regime) und Datenbasis.
+Phase 3: Indikatoren, Sparplan-Backtest mit XIRR, Datenbasis.
 Starten mit:  streamlit run app.py
 """
 
@@ -11,7 +11,7 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
-from vix_ko import charts, data_loader, database, indicators
+from vix_ko import baselines, charts, data_loader, database, indicators, metrics
 from vix_ko.config import TICKER_DESCRIPTIONS, DataSettings, StrategyParams
 
 settings = DataSettings()
@@ -52,6 +52,11 @@ def load_indicators(params: StrategyParams) -> pd.DataFrame:
     return indicators.compute_indicators(
         load_daily_prices("^GSPC"), load_daily_prices("^VIX"), load_daily_prices("^VIXEQ"), params
     )
+
+
+@st.cache_data
+def load_savings_plan(params: StrategyParams) -> baselines.SavingsPlanResult:
+    return baselines.savings_plan(load_daily_prices("^SP500TR"), params)
 
 
 def run_update() -> list[data_loader.UpdateResult]:
@@ -103,6 +108,11 @@ period_start = st.sidebar.date_input(
 )
 period_end = st.sidebar.date_input("Ende", value=date.today(), format="DD.MM.YYYY")
 
+st.sidebar.subheader("Ansparen")
+monthly_savings = st.sidebar.slider(
+    "Sparrate pro Monat (USD)", 50, 5000, int(default_params.monthly_savings), step=50
+)
+
 st.sidebar.subheader("Einstieg")
 stage_variant = st.sidebar.radio(
     "Stufen-Variante", ["B1", "A"], index=["B1", "A"].index(default_params.stage_variant),
@@ -138,10 +148,18 @@ with st.sidebar.expander("Regime-Grenzen (z-Wert)"):
         "dispersion ab", value=default_params.regime_dispersion_from, step=0.1
     )
 
+st.sidebar.subheader("Kosten")
+fee_per_order = st.sidebar.number_input(
+    "Ordergebühr (USD)", min_value=0.0, value=default_params.fee_per_order, step=0.5,
+    help="Gilt für jede Order: Sparplan-Rate und (ab Phase 5) jeder Kauf/Verkauf der Strategie.",
+)
+
 params = replace(
     default_params,
     backtest_start=period_start,
     backtest_end=period_end,
+    monthly_savings=float(monthly_savings),
+    fee_per_order=fee_per_order,
     stage_variant=stage_variant,
     vix_spike_level=vix_spike_level,
     vix_sma_days=vix_sma_days,
@@ -182,7 +200,7 @@ if update_clicked or database_is_empty:
     show_update_results(update_results)
     availability = load_availability()
 
-indicator_tab, data_tab = st.tabs(["Indikatoren", "Daten"])
+indicator_tab, backtest_tab, data_tab = st.tabs(["Indikatoren", "Backtest", "Daten"])
 
 
 # ------------------------------------------------------------ Tab Indikatoren
@@ -224,6 +242,72 @@ with indicator_tab:
         )
         st.plotly_chart(charts.vix_chart(shown, params), use_container_width=True)
         st.plotly_chart(charts.regime_chart(shown, params), use_container_width=True)
+
+
+# --------------------------------------------------------------- Tab Backtest
+
+with backtest_tab:
+    st.subheader("Sparplan (Baseline)")
+    st.caption(
+        f"Am ersten Handelstag jedes Monats {params.monthly_savings:,.0f} USD in den S&P 500 "
+        f"Total Return (^SP500TR, inkl. Dividenden), abzüglich {params.fee_per_order:g} USD "
+        "Ordergebühr. Kauf zum Eröffnungskurs, nie verkaufen."
+    )
+    try:
+        savings = load_savings_plan(params)
+    except ValueError as error:
+        st.info(str(error))
+    else:
+        savings_metrics = metrics.savings_plan_metrics(savings)
+        first_day, last_day = savings.daily.index[0], savings.daily.index[-1]
+        st.markdown(f"**Zeitraum:** {first_day:%d.%m.%Y} bis {last_day:%d.%m.%Y}")
+
+        card_columns = st.columns(5)
+        card_columns[0].metric("Endwert brutto (USD)", f"{savings_metrics.final_value:,.0f}")
+        card_columns[1].metric(
+            "Einzahlungen (USD)", f"{savings_metrics.total_invested:,.0f}",
+            help=f"{savings_metrics.number_of_purchases} Raten, davon "
+            f"{savings_metrics.total_fees:,.0f} USD Gebühren",
+        )
+        card_columns[2].metric(
+            "Gewinn brutto (USD)", f"{savings_metrics.profit:,.0f}",
+            delta=f"{savings_metrics.profit / savings_metrics.total_invested:.0%} auf Einzahlungen",
+        )
+        card_columns[3].metric(
+            "XIRR p. a.", f"{savings_metrics.xirr:.2%}",
+            help="Geldgewichtete Rendite pro Jahr: berücksichtigt, wann jede Rate eingezahlt wurde.",
+        )
+        card_columns[4].metric(
+            "Max. Drawdown Depot", f"{savings_metrics.max_drawdown:.1%}",
+            help="Größter Rückgang des Depotwerts vom Höchststand. Laufende Einzahlungen "
+            "füllen das Depot wieder auf, daher kann er kleiner sein als der des Index.",
+        )
+
+        st.plotly_chart(charts.savings_plan_chart(savings.daily), use_container_width=True)
+
+        notes = [
+            "Brutto-Werte: Steuern werden in Phase 8 ergänzt.",
+            "Alle Beträge in USD, Wechselkurs ignoriert. Kein Spread beim Sparplan.",
+        ]
+        if savings.close_fallback_days:
+            fallback_dates = savings.purchases.index[savings.purchases["price_source"] == "close"]
+            notes.append(
+                f"Vereinfachung: An {savings.close_fallback_days} Kauftag(en) "
+                f"({', '.join(f'{day:%d.%m.%Y}' for day in fallback_dates)}) fehlt ein echter "
+                "Eröffnungskurs (Open = Close bei Yahoo), dort wurde zum Schlusskurs gekauft."
+            )
+        st.caption("  \n".join(notes))
+
+        with st.expander("Alle Käufe"):
+            st.dataframe(
+                savings.purchases.rename(
+                    columns={
+                        "price": "Kurs", "price_source": "Kursart", "payment": "Rate (USD)",
+                        "fee": "Gebühr (USD)", "units_bought": "Anteile",
+                    }
+                ),
+                use_container_width=True,
+            )
 
 
 # ------------------------------------------------------------------ Tab Daten

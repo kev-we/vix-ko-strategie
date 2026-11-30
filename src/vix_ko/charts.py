@@ -185,3 +185,23 @@ def regime_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figure:
         legend=dict(orientation="h", y=-0.12),
     )
     return figure
+
+
+def savings_plan_chart(daily: pd.DataFrame) -> go.Figure:
+    """Depotwert des Sparplans gegenüber der Summe der Einzahlungen."""
+    figure = go.Figure()
+    figure.add_scatter(
+        x=daily.index, y=daily["invested"], mode="lines", name="Einzahlungen (kumuliert)",
+        line=dict(color="#7F7F7F", shape="hv", width=1.5),  # Treppe: springt bei jeder Rate
+    )
+    figure.add_scatter(
+        x=daily.index, y=daily["value"], mode="lines", name="Depotwert Sparplan",
+        line=dict(color="#2CA02C", width=2),
+        fill="tonexty", fillcolor="rgba(44,160,44,0.12)",  # Fläche = Gewinn
+    )
+    figure.update_layout(
+        title="Sparplan ^SP500TR: Depotwert und Einzahlungen", height=CHART_HEIGHT,
+        margin=CHART_MARGIN, hovermode="x unified", yaxis_tickformat=",.0f",
+        yaxis_title="USD", legend=dict(orientation="h", y=-0.15),
+    )
+    return figure

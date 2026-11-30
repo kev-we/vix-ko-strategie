@@ -56,6 +56,15 @@ Yahoo liefert für `^VIXEQ` nur wenige Tage. Die Historie wird automatisch von C
 (`VIXEQ_History.csv`, nur Schlusskurse, ab 19.06.2014). Yahoo ergänzt die letzten Tage.
 Manueller CSV-Upload bleibt als Fallback.
 
+## 5. Sparplan-Baseline präzisiert (SPEC 9.1, 8) – 30.11.2026
+
+- Je Rate wird `fee_per_order` (1 USD) abgezogen, investiert wird `monthly_savings − fee_per_order`.
+  Kein Spread beim Sparplan.
+- Kaufkurs: Open von `^SP500TR` (geprüft: echte Open-Werte, seit 2014 nur 4 Tage mit Open = Close).
+  Fehlt der Open oder ist er gleich dem Close (Platzhalter bei Yahoo), wird zum Close gekauft.
+  Betrifft im Zeitraum 2014–2026 genau einen Kauftag (01.07.2019); wird in der UI angezeigt.
+- Max. Drawdown wird auf den Depotwert inkl. laufender Einzahlungen berechnet (wie SPEC 9.2).
+
 ---
 
 ## Offene Fragen
