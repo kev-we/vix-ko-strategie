@@ -17,7 +17,8 @@ settings = DataSettings()
 
 # Wie viele Kalendertage der Stundenchart zeigt
 HOURLY_CHART_DAYS = 10
-# Ab dieser Anzahl Tage wird statt Kerzen eine Linie gezeichnet (Kerzen werden sonst unlesbar)
+# Ab dieser Anzahl Tage wird statt Kerzen eine Linie gezeichnet (Kerzen werden sonst unlesbar).
+# Auch ohne Open/High/Low (z. B. Cboe-Daten mit nur Schlusskursen) wird eine Linie gezeichnet.
 MAX_DAYS_FOR_CANDLESTICK = 400
 
 st.set_page_config(page_title="VIX-KO-Strategie", layout="wide")
@@ -82,7 +83,8 @@ def show_update_results(results: list[data_loader.UpdateResult]) -> None:
 
 
 def daily_price_chart(prices: pd.DataFrame, title: str) -> go.Figure:
-    if len(prices) <= MAX_DAYS_FOR_CANDLESTICK:
+    has_full_ohlc = prices[["open", "high", "low"]].notna().all().all()
+    if has_full_ohlc and len(prices) <= MAX_DAYS_FOR_CANDLESTICK:
         trace = go.Candlestick(
             x=prices.index, open=prices["open"], high=prices["high"],
             low=prices["low"], close=prices["close"], name="OHLC",
@@ -118,8 +120,9 @@ update_clicked = st.sidebar.button("Daten aktualisieren", use_container_width=Tr
 
 st.sidebar.subheader("CSV-Import (Fallback)")
 st.sidebar.caption(
-    "Falls Yahoo für einen Ticker zu wenig Historie liefert: "
-    "CSV von der Cboe-Website hochladen (Spalten DATE, OPEN, HIGH, LOW, CLOSE)."
+    "Die VIXEQ-Historie wird bei „Daten aktualisieren“ automatisch von Cboe geladen. "
+    "Falls das nicht klappt: CSV von der Cboe-Website hier hochladen "
+    "(Spalten DATE,VIXEQ oder DATE,OPEN,HIGH,LOW,CLOSE)."
 )
 csv_ticker = st.sidebar.selectbox("Ticker für CSV", settings.csv_import_tickers)
 csv_file = st.sidebar.file_uploader("CSV-Datei", type="csv")

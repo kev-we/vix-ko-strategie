@@ -133,7 +133,10 @@ def test_later_update_only_loads_recent_days_with_overlap(connection, fake_yahoo
 
 def test_update_all_continues_after_error(connection, fake_yahoo):
     settings = DataSettings(
-        daily_tickers=("^GSPC", "^VIX"), hourly_tickers=(), max_download_attempts=1
+        daily_tickers=("^GSPC", "^VIX"),
+        hourly_tickers=(),
+        cboe_history_urls=(),  # kein echter Cboe-Download im Test
+        max_download_attempts=1,
     )
     fake_yahoo.responses = [ConnectionError("down"), make_yfinance_frame(["2024-01-02"], [15.0])]
 
@@ -183,12 +186,89 @@ def test_parse_cboe_csv_with_full_ohlc():
     assert prices.loc["2014-01-02", "high"] == 22.0
 
 
-def test_parse_cboe_csv_with_close_only_fills_ohlc():
+def test_parse_cboe_csv_with_close_only_leaves_ohlc_empty():
     prices = data_loader.parse_cboe_csv(io.StringIO("Date,Close\n2014-01-02,21.5\n"))
 
-    assert prices.iloc[0].tolist() == [21.5, 21.5, 21.5, 21.5]
+    assert prices.loc["2014-01-02", "close"] == 21.5
+    assert prices[["open", "high", "low"]].isna().all().all()
 
 
 def test_parse_cboe_csv_rejects_missing_columns():
     with pytest.raises(ValueError):
         data_loader.parse_cboe_csv(io.StringIO("Datum,Wert\n2014-01-02,21.5\n"))
+
+
+# ---------------------------------------------- Echtes Cboe-Format (VIXEQ)
+# Kopfzeile und erste/letzte Zeilen 1:1 aus VIXEQ_History.csv von cdn-api.cboe.com
+REAL_CBOE_VIXEQ_CSV = (
+    "DATE,VIXEQ\n"
+    "06/19/2014,20.780000\n"
+    "06/20/2014,20.440000\n"
+    "06/23/2014,20.840000\n"
+    "11/24/2026,50.040000\n"
+)
+
+
+def test_parse_real_cboe_vixeq_format():
+    prices = data_loader.parse_cboe_csv(io.StringIO(REAL_CBOE_VIXEQ_CSV))
+
+    assert list(prices.columns) == ["open", "high", "low", "close"]
+    assert prices.index[0] == pd.Timestamp("2014-06-19")  # MM/DD/YYYY richtig gelesen
+    assert prices.index[-1] == pd.Timestamp("2026-11-24")
+    assert prices.loc["2014-06-20", "close"] == 20.44
+    assert prices[["open", "high", "low"]].isna().all().all()
+
+
+def test_parse_cboe_csv_rejects_several_value_columns_without_close():
+    with pytest.raises(ValueError):
+        data_loader.parse_cboe_csv(io.StringIO("DATE,VIX,VIXEQ\n06/19/2014,12,20\n"))
+
+
+def test_cboe_close_does_not_erase_yahoo_ohlc(connection):
+    yahoo = data_loader.normalize_daily_prices(make_yfinance_frame(["2026-11-24"], [50.21]))
+    yahoo["high"] = 51.32
+    database.write_daily_prices(connection, "^VIXEQ", yahoo)
+
+    cboe = data_loader.parse_cboe_csv(io.StringIO(REAL_CBOE_VIXEQ_CSV))
+    database.write_daily_prices(connection, "^VIXEQ", cboe)
+
+    stored = database.read_daily_prices(connection, "^VIXEQ")
+    assert stored.loc["2026-11-24", "close"] == 50.04  # Schlusskurs von Cboe
+    assert stored.loc["2026-11-24", "high"] == 51.32  # High von Yahoo bleibt erhalten
+    assert pd.isna(stored.loc["2014-06-19", "high"])  # nur Cboe -> High leer
+
+
+class FakeResponse:
+    """Ersetzt die Antwort von urllib.request.urlopen."""
+
+    def __init__(self, body: bytes):
+        self.body = body
+
+    def read(self):
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception_info):
+        return False
+
+
+def test_update_cboe_history_downloads_and_stores(connection, monkeypatch):
+    attempts = []
+
+    def fake_urlopen(url, timeout):
+        attempts.append((url, timeout))
+        if len(attempts) == 1:
+            raise TimeoutError("Cboe antwortet nicht")
+        return FakeResponse(REAL_CBOE_VIXEQ_CSV.encode())
+
+    monkeypatch.setattr(data_loader.urllib.request, "urlopen", fake_urlopen)
+
+    rows_written = data_loader.update_cboe_history(connection, "^VIXEQ", FAST_SETTINGS)
+
+    assert rows_written == 4
+    assert len(attempts) == 2  # erster Versuch scheitert, zweiter klappt
+    assert attempts[0][0] == dict(FAST_SETTINGS.cboe_history_urls)["^VIXEQ"]
+    assert attempts[0][1] == FAST_SETTINGS.download_timeout_seconds
+    assert database.last_daily_date(connection, "^VIXEQ") == pd.Timestamp("2026-11-24")

@@ -1,9 +1,12 @@
 """Kursdaten von Yahoo Finance laden und in der SQLite-Datenbank aktualisieren (SPEC 4)."""
 
+import io
 import sqlite3
 import time
+import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import IO
+from typing import IO, TypeVar
 
 import pandas as pd
 import yfinance as yf
@@ -15,6 +18,9 @@ from vix_ko.config import DataSettings
 # yfinance verschluckt Fehler sonst still und liefert nur eine leere Tabelle.
 # Wir wollen echte Fehler sehen, um bei Netzwerkproblemen erneut zu versuchen.
 yf.config.debug.hide_exceptions = False
+
+# Platzhalter-Typ für call_with_retry: "gibt zurück, was die übergebene Funktion zurückgibt"
+T = TypeVar("T")
 
 
 @dataclass
@@ -30,13 +36,30 @@ class UpdateResult:
 # ------------------------------------------------------------------ Download
 
 
+def call_with_retry(download_function: Callable[[], T], settings: DataSettings) -> T:
+    """Ruft download_function auf; bei einem Fehler wird mit wachsender Pause erneut versucht.
+
+    Pausen: retry_base_wait_seconds, dann doppelt so lang usw. (2, 4, 8 s).
+    Nach max_download_attempts Fehlversuchen wird der letzte Fehler weitergereicht.
+    """
+    for attempt in range(1, settings.max_download_attempts + 1):
+        try:
+            return download_function()
+        except Exception:
+            if attempt == settings.max_download_attempts:
+                raise
+            time.sleep(settings.retry_base_wait_seconds * 2 ** (attempt - 1))
+    raise RuntimeError("max_download_attempts muss mindestens 1 sein")
+
+
 def download_prices(ticker: str, interval: str, settings: DataSettings, **date_range) -> pd.DataFrame:
     """Lädt Kurse von Yahoo, mit Timeout und erneuten Versuchen.
 
     date_range ist entweder period="max" / "729d" oder start="JJJJ-MM-TT".
     Gibt die Rohdaten von yfinance zurück (leer, wenn es keine Daten gibt).
     """
-    for attempt in range(1, settings.max_download_attempts + 1):
+
+    def download_once() -> pd.DataFrame:
         try:
             return yf.Ticker(ticker).history(
                 interval=interval,
@@ -49,12 +72,19 @@ def download_prices(ticker: str, interval: str, settings: DataSettings, **date_r
             # Kein Netzwerkfehler: Yahoo hat für diesen Zeitraum schlicht keine Daten
             # (z. B. Update am Wochenende). Erneut versuchen bringt nichts.
             return pd.DataFrame()
-        except Exception:
-            if attempt == settings.max_download_attempts:
-                raise
-            wait_seconds = settings.retry_base_wait_seconds * 2 ** (attempt - 1)
-            time.sleep(wait_seconds)
-    return pd.DataFrame()  # wird nie erreicht, beruhigt aber die Typprüfung
+
+    return call_with_retry(download_once, settings)
+
+
+def download_cboe_history(url: str, settings: DataSettings) -> pd.DataFrame:
+    """Lädt eine Kurshistorie als CSV von Cboe (mit Timeout und erneuten Versuchen)."""
+
+    def download_once() -> bytes:
+        with urllib.request.urlopen(url, timeout=settings.download_timeout_seconds) as response:
+            return response.read()
+
+    csv_bytes = call_with_retry(download_once, settings)
+    return parse_cboe_csv(io.BytesIO(csv_bytes))
 
 
 def normalize_daily_prices(raw_prices: pd.DataFrame) -> pd.DataFrame:
@@ -111,9 +141,23 @@ def update_hourly_prices(connection: sqlite3.Connection, ticker: str, settings: 
     return database.write_hourly_prices(connection, ticker, normalize_hourly_prices(raw_prices))
 
 
+def update_cboe_history(connection: sqlite3.Connection, ticker: str, settings: DataSettings) -> int:
+    """Lädt die komplette Cboe-Historie eines Tickers neu (Datei ist klein, ca. 65 KB).
+
+    Es werden nur Schlusskurse geschrieben; vorhandene Open/High/Low von Yahoo bleiben erhalten.
+    """
+    url = dict(settings.cboe_history_urls)[ticker]
+    return database.write_daily_prices(connection, ticker, download_cboe_history(url, settings))
+
+
 def update_all_prices(connection: sqlite3.Connection, settings: DataSettings) -> list[UpdateResult]:
-    """Aktualisiert alle Ticker. Ein Fehler bei einem Ticker stoppt die anderen nicht."""
-    jobs = [(ticker, "1d", update_daily_prices) for ticker in settings.daily_tickers]
+    """Aktualisiert alle Ticker. Ein Fehler bei einem Ticker stoppt die anderen nicht.
+
+    Reihenfolge: zuerst Cboe-Historien, dann Yahoo. Yahoo ergänzt so die letzten Tage,
+    die Cboe evtl. noch nicht veröffentlicht hat.
+    """
+    jobs = [(ticker, "1d (Cboe)", update_cboe_history) for ticker, _ in settings.cboe_history_urls]
+    jobs += [(ticker, "1d", update_daily_prices) for ticker in settings.daily_tickers]
     jobs += [(ticker, "1h", update_hourly_prices) for ticker in settings.hourly_tickers]
 
     results = []
@@ -147,20 +191,31 @@ def check_availability(connection: sqlite3.Connection, settings: DataSettings) -
 
 
 def parse_cboe_csv(csv_file: str | IO) -> pd.DataFrame:
-    """Liest eine Kurshistorie im Cboe-Format (z. B. VIXEQ_History.csv).
+    """Liest eine Kurshistorie im Cboe-Format (Groß-/Kleinschreibung der Spalten egal).
 
-    Erwartet die Spalten DATE und CLOSE (Groß-/Kleinschreibung egal).
-    OPEN/HIGH/LOW sind optional; fehlen sie, wird der Schlusskurs eingesetzt.
+    Zwei Formate werden erkannt:
+    - "DATE,VIXEQ" (echte Cboe-Datei): genau eine Wertespalte -> wird als close genommen
+    - "DATE,OPEN,HIGH,LOW,CLOSE": alle Kurse vorhanden
+    Fehlende OPEN/HIGH/LOW bleiben leer (NaN), sie werden NICHT mit dem Schlusskurs gefüllt.
     Datum im US-Format MM/DD/YYYY oder als JJJJ-MM-TT.
     """
     raw_prices = pd.read_csv(csv_file)
     raw_prices.columns = raw_prices.columns.str.strip().str.lower()
-    if "date" not in raw_prices.columns or "close" not in raw_prices.columns:
-        raise ValueError("CSV braucht mindestens die Spalten DATE und CLOSE.")
+    if "date" not in raw_prices.columns:
+        raise ValueError("CSV braucht eine Spalte DATE.")
+
+    if "close" not in raw_prices.columns:
+        value_columns = [column for column in raw_prices.columns if column != "date"]
+        if len(value_columns) != 1:
+            raise ValueError(
+                "CSV braucht eine Spalte CLOSE oder genau eine Wertespalte (z. B. VIXEQ), "
+                f"gefunden: {value_columns}"
+            )
+        raw_prices = raw_prices.rename(columns={value_columns[0]: "close"})
 
     for column in ["open", "high", "low"]:
         if column not in raw_prices.columns:
-            raw_prices[column] = raw_prices["close"]
+            raw_prices[column] = float("nan")
 
     raw_prices["date"] = pd.to_datetime(raw_prices["date"], format="mixed", dayfirst=False)
     prices = raw_prices.set_index("date")[database.PRICE_COLUMNS].astype(float)

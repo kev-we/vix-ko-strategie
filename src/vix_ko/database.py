@@ -44,18 +44,36 @@ def connect(database_path: Path) -> sqlite3.Connection:
 # ---------------------------------------------------------------- Tagesdaten
 
 
+def _without_nan(values: list) -> list:
+    """Ersetzt fehlende Werte (NaN) durch None, damit SQLite sie als NULL speichert."""
+    return [None if pd.isna(value) else value for value in values]
+
+
+# Upsert: neue Zeile einfügen; existiert (ticker, date) schon, wird aktualisiert.
+# COALESCE(neu, alt) nimmt den neuen Wert, außer er ist leer (NULL) – dann bleibt der alte.
+# So überschreibt z. B. die Cboe-CSV (nur Schlusskurse) keine Open/High/Low-Werte von Yahoo.
+_UPSERT_DAILY_SQL = """
+INSERT INTO prices_daily (ticker, date, open, high, low, close)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (ticker, date) DO UPDATE SET
+    open  = COALESCE(excluded.open,  open),
+    high  = COALESCE(excluded.high,  high),
+    low   = COALESCE(excluded.low,   low),
+    close = COALESCE(excluded.close, close)
+"""
+
+
 def write_daily_prices(connection: sqlite3.Connection, ticker: str, prices: pd.DataFrame) -> int:
-    """Schreibt Tageskurse. Vorhandene Tage werden überschrieben. Gibt Anzahl Zeilen zurück."""
+    """Schreibt Tageskurse. Vorhandene Werte werden überschrieben, aber nie durch leere Werte.
+
+    Gibt die Anzahl geschriebener Zeilen zurück.
+    """
     rows = [
-        (ticker, trading_day.strftime("%Y-%m-%d"), *values)
+        (ticker, trading_day.strftime("%Y-%m-%d"), *_without_nan(values))
         for trading_day, *values in prices[PRICE_COLUMNS].itertuples()
     ]
     with connection:  # "with" sorgt für commit bzw. rollback bei Fehler
-        connection.executemany(
-            "INSERT OR REPLACE INTO prices_daily (ticker, date, open, high, low, close) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            rows,
-        )
+        connection.executemany(_UPSERT_DAILY_SQL, rows)
     return len(rows)
 
 

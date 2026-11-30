@@ -50,3 +50,12 @@ class DataSettings:
 
     # Für diese Ticker wird ein CSV-Import angeboten, falls Yahoo zu wenig liefert
     csv_import_tickers: tuple[str, ...] = ("^VIXEQ",)
+
+    # Historie direkt von Cboe (Yahoo hat für ^VIXEQ nur wenige Tage).
+    # Paare aus (Ticker, URL). Format: "DATE,VIXEQ", Datum MM/DD/YYYY, nur Schlusskurse.
+    cboe_history_urls: tuple[tuple[str, str], ...] = (
+        (
+            "^VIXEQ",
+            "https://cdn-api.cboe.com/api/global/us_indices/daily_prices/VIXEQ_History.csv",
+        ),
+    )
