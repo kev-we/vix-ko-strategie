@@ -88,12 +88,7 @@ def show_update_results(results: list[data_loader.UpdateResult]) -> None:
 
 def regime_thresholds_are_valid(params: StrategyParams) -> bool:
     """Die Regime-Grenzen müssen von unten nach oben echt steigen."""
-    return (
-        params.regime_concentration_below
-        < params.regime_elevated_from
-        < params.regime_dispersion_from
-        < params.regime_systemic_from
-    )
+    return params.regime_systemic_below < params.regime_elevated_below < params.regime_dispersion_from
 
 
 # ------------------------------------------------------------------- Sidebar
@@ -124,19 +119,23 @@ vix_sma_days = st.sidebar.slider("VIX-SMA (Tage)", 3, 50, default_params.vix_sma
 regime_window_days = st.sidebar.slider(
     "Regime-Fenster (Tage)", 20, 250, default_params.regime_window_days
 )
+regime_confirm_days = st.sidebar.slider(
+    "Regime bestätigt nach (Tagen in Folge)", 1, 20, default_params.regime_confirm_days,
+    help="Ein neues Regime gilt erst, wenn es so viele Handelstage in Folge besteht. 1 = ungeglättet.",
+)
 with st.sidebar.expander("Regime-Grenzen (z-Wert)"):
-    st.caption("Nur 1,5σ (systemic) stammt aus dem Regime Detector, die übrigen sind Annahmen.")
-    regime_concentration_below = st.number_input(
-        "concentration unter", value=default_params.regime_concentration_below, step=0.1
+    st.caption(
+        "Krise = niedriger z-Wert (VIXEQ/VIX fällt, weil die Korrelation steigt). "
+        "−1,5σ entspricht der Grenze des Regime Detectors, die übrigen sind Annahmen."
     )
-    regime_elevated_from = st.number_input(
-        "elevated ab", value=default_params.regime_elevated_from, step=0.1
+    regime_systemic_below = st.number_input(
+        "systemic unter", value=default_params.regime_systemic_below, step=0.1
+    )
+    regime_elevated_below = st.number_input(
+        "elevated unter", value=default_params.regime_elevated_below, step=0.1
     )
     regime_dispersion_from = st.number_input(
         "dispersion ab", value=default_params.regime_dispersion_from, step=0.1
-    )
-    regime_systemic_from = st.number_input(
-        "systemic ab", value=default_params.regime_systemic_from, step=0.1
     )
 
 params = replace(
@@ -147,19 +146,18 @@ params = replace(
     vix_spike_level=vix_spike_level,
     vix_sma_days=vix_sma_days,
     regime_window_days=regime_window_days,
-    regime_concentration_below=regime_concentration_below,
-    regime_elevated_from=regime_elevated_from,
+    regime_confirm_days=regime_confirm_days,
+    regime_systemic_below=regime_systemic_below,
+    regime_elevated_below=regime_elevated_below,
     regime_dispersion_from=regime_dispersion_from,
-    regime_systemic_from=regime_systemic_from,
 )
 if not regime_thresholds_are_valid(params):
     st.sidebar.error("Regime-Grenzen müssen aufsteigend sein – Defaults werden verwendet.")
     params = replace(
         params,
-        regime_concentration_below=default_params.regime_concentration_below,
-        regime_elevated_from=default_params.regime_elevated_from,
+        regime_systemic_below=default_params.regime_systemic_below,
+        regime_elevated_below=default_params.regime_elevated_below,
         regime_dispersion_from=default_params.regime_dispersion_from,
-        regime_systemic_from=default_params.regime_systemic_from,
     )
 
 st.sidebar.header("Daten")
@@ -212,7 +210,8 @@ with indicator_tab:
             st.info(
                 f"An {unknown_regime_days} Handelstagen im Zeitraum ist das Regime „unknown“: "
                 "VIXEQ-Daten gibt es erst ab 19.06.2014, danach braucht das Regime-Fenster "
-                f"{params.regime_window_days} Tage Vorlauf. Der Regime-Filter wird dort übersprungen."
+                f"{params.regime_window_days} Tage Vorlauf plus {params.regime_confirm_days} Tage "
+                "Bestätigung. Der Regime-Filter wird dort übersprungen."
             )
 
         st.plotly_chart(charts.sp500_with_high_chart(shown, params), use_container_width=True)

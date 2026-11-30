@@ -10,8 +10,9 @@ import pandas as pd
 from vix_ko.config import StrategyParams
 
 REGIME_UNKNOWN = "unknown"
-# Reihenfolge von niedrigem zu hohem z-Wert (passend zu den Grenzen in StrategyParams)
-REGIME_LABELS = ("concentration", "normal", "elevated", "dispersion", "systemic")
+# Reihenfolge von niedrigem zu hohem z-Wert (passend zu den Grenzen in StrategyParams).
+# Niedriger z-Wert = VIXEQ/VIX gefallen = Einzelwerte bewegen sich gemeinsam = Krise.
+REGIME_LABELS = ("systemic", "elevated", "normal", "dispersion")
 
 
 def rolling_high(daily_high: pd.Series, window_days: int) -> pd.Series:
@@ -48,22 +49,41 @@ def regime_z_score(vixeq_close: pd.Series, vix_close: pd.Series, window_days: in
 
 
 def classify_regime(z_score: pd.Series, params: StrategyParams) -> pd.Series:
-    """Ordnet jeden z-Wert einem Regime zu. Fehlender z-Wert -> "unknown".
+    """Ordnet jeden z-Wert einem Regime zu (ungeglättet). Fehlender z-Wert -> "unknown".
 
-    Grenzen (Default):  z < -1.0 concentration | -1.0 <= z < 0.5 normal |
-    0.5 <= z < 1.0 elevated | 1.0 <= z < 1.5 dispersion | z >= 1.5 systemic
+    Grenzen (Default):  z < -1.5 systemic | -1.5 <= z < -1.0 elevated |
+    -1.0 <= z < 1.0 normal | z >= 1.0 dispersion
     """
     bin_edges = [
         -np.inf,
-        params.regime_concentration_below,
-        params.regime_elevated_from,
+        params.regime_systemic_below,
+        params.regime_elevated_below,
         params.regime_dispersion_from,
-        params.regime_systemic_from,
         np.inf,
     ]
-    # right=False: Intervalle sind links geschlossen, z. B. [-1.0, 0.5) -> -1.0 gehört zu "normal"
+    # right=False: Intervalle sind links geschlossen, z. B. [-1.5, -1.0) -> -1.5 gehört zu "elevated"
     regimes = pd.cut(z_score, bins=bin_edges, labels=REGIME_LABELS, right=False)
     return regimes.astype(object).where(regimes.notna(), REGIME_UNKNOWN)
+
+
+def confirm_regime(raw_regime: pd.Series, confirm_days: int) -> pd.Series:
+    """Glättung: Ein neues Regime gilt erst, wenn es confirm_days Handelstage in Folge besteht.
+
+    Bis dahin bleibt das zuletzt bestätigte Regime gültig. Am Anfang (noch nichts bestätigt)
+    ist das Regime "unknown". Es werden nur Tage bis einschließlich t verwendet.
+
+    Beispiel mit confirm_days = 3:
+        roh:        normal normal normal systemic systemic systemic normal
+        bestätigt:  unknown unknown normal normal normal  systemic systemic
+    """
+    # 1. Jede neue Serie gleicher Werte bekommt eine neue Nummer
+    #    (True, wenn sich der Wert gegenüber dem Vortag ändert; cumsum zählt die Wechsel).
+    run_number = (raw_regime != raw_regime.shift()).cumsum()
+    # 2. Der wievielte Tag seiner Serie ist jeder Tag? (1, 2, 3, ...)
+    day_in_run = raw_regime.groupby(run_number).cumcount() + 1
+    # 3. Ab Tag confirm_days gilt der neue Wert, davor bleibt der letzte bestätigte Wert stehen.
+    confirmed = raw_regime.where(day_in_run >= confirm_days)
+    return confirmed.ffill().fillna(REGIME_UNKNOWN)
 
 
 def compute_indicators(
@@ -93,5 +113,6 @@ def compute_indicators(
     indicators["vixeq_close"] = vixeq["close"].reindex(sp500.index)
     indicators["regime_ratio"] = regime_values["regime_ratio"].reindex(sp500.index)
     indicators["regime_z"] = regime_values["regime_z"].reindex(sp500.index)
-    indicators["regime"] = classify_regime(indicators["regime_z"], params)
+    indicators["regime_raw"] = classify_regime(indicators["regime_z"], params)
+    indicators["regime"] = confirm_regime(indicators["regime_raw"], params.regime_confirm_days)
     return indicators

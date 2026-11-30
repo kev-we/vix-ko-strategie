@@ -14,6 +14,11 @@ def series(values, start="2024-01-01"):
     return pd.Series(values, index=pd.bdate_range(start, periods=len(values)), dtype=float)
 
 
+def make_prices(closes, start="2024-01-01"):
+    close = series(closes, start)
+    return pd.DataFrame({"open": close, "high": close + 1, "low": close - 1, "close": close})
+
+
 # ------------------------------------------------------------- 52W-Hoch
 
 
@@ -91,14 +96,14 @@ def test_regime_z_score_uses_only_days_with_both_values():
 @pytest.mark.parametrize(
     "z_value, expected_regime",
     [
-        (-1.5, "concentration"),
-        (-1.0, "normal"),  # Grenze gehört zum oberen Regime
+        (-3.0, "systemic"),  # stark gefallenes VIXEQ/VIX = Krise
+        (-1.5, "elevated"),  # Grenze gehört zum oberen Regime
+        (-1.2, "elevated"),
+        (-1.0, "normal"),
         (0.0, "normal"),
-        (0.5, "elevated"),
-        (0.99, "elevated"),
+        (0.99, "normal"),
         (1.0, "dispersion"),
-        (1.5, "systemic"),
-        (4.0, "systemic"),
+        (3.0, "dispersion"),
         (float("nan"), "unknown"),
     ],
 )
@@ -109,19 +114,95 @@ def test_classify_regime_boundaries(z_value, expected_regime):
 
 
 def test_classify_regime_uses_params():
-    params = StrategyParams(regime_systemic_from=2.0)
+    params = StrategyParams(regime_systemic_below=-2.0)
 
-    result = indicators.classify_regime(series([1.7]), params)
+    result = indicators.classify_regime(series([-1.7]), params)
 
-    assert result.iloc[0] == "dispersion"  # 1.7 liegt jetzt unter der Grenze 2.0
+    assert result.iloc[0] == "elevated"  # -1.7 liegt jetzt über der systemic-Grenze -2.0
+
+
+def test_falling_vixeq_to_vix_ratio_means_systemic():
+    """Krise: Index-VIX steigt stärker als VIXEQ -> Verhältnis fällt -> niedriges z -> systemic."""
+    calm_days = 30
+    vix_close = series([15.0] * calm_days + [45.0])
+    # VIXEQ schwankt ruhig um 30 (damit die Standardabweichung nicht 0 ist), dann nur leicht höher
+    vixeq_close = series([30.0 + 0.3 * (day % 3) for day in range(calm_days)] + [50.0])
+    params = StrategyParams(regime_window_days=calm_days)
+
+    z_score = indicators.regime_z_score(vixeq_close, vix_close, params.regime_window_days)["regime_z"]
+
+    assert z_score.iloc[-1] < params.regime_systemic_below
+    assert indicators.classify_regime(z_score, params).iloc[-1] == "systemic"
+
+
+def test_rising_vixeq_to_vix_ratio_means_dispersion():
+    """Einzelwerte schwanken stark, Index ruhig -> Verhältnis steigt -> hohes z -> dispersion."""
+    calm_days = 30
+    vix_close = series([15.0] * (calm_days + 1))
+    vixeq_close = series([30.0 + 0.3 * (day % 3) for day in range(calm_days)] + [40.0])
+    params = StrategyParams(regime_window_days=calm_days)
+
+    z_score = indicators.regime_z_score(vixeq_close, vix_close, params.regime_window_days)["regime_z"]
+
+    assert indicators.classify_regime(z_score, params).iloc[-1] == "dispersion"
+
+
+# ---------------------------------------------------- Regime-Glättung
+
+
+def regimes(labels):
+    return pd.Series(labels, index=pd.bdate_range("2024-01-01", periods=len(labels)), dtype=object)
+
+
+def test_confirm_regime_example_from_docstring():
+    raw = regimes(["normal"] * 3 + ["systemic"] * 3 + ["normal"])
+
+    result = indicators.confirm_regime(raw, confirm_days=3)
+
+    assert result.tolist() == [
+        "unknown", "unknown", "normal",  # normal erst am 3. Tag bestätigt
+        "normal", "normal", "systemic",  # systemic erst am 3. Tag in Folge
+        "systemic",  # ein einzelner normal-Tag ändert noch nichts
+    ]
+
+
+def test_confirm_regime_ignores_short_spikes():
+    raw = regimes(["normal"] * 5 + ["systemic"] * 4 + ["normal"] * 5)
+
+    result = indicators.confirm_regime(raw, confirm_days=5)
+
+    # 4 Tage systemic reichen bei confirm_days = 5 nicht -> durchgehend normal (ab Tag 5)
+    assert set(result.iloc[4:]) == {"normal"}
+
+
+def test_confirm_regime_needs_consecutive_days():
+    # systemic 3 Tage, kurz unterbrochen, dann wieder 3 Tage: nie 5 in Folge
+    raw = regimes(["normal"] * 5 + ["systemic"] * 3 + ["elevated"] + ["systemic"] * 3)
+
+    result = indicators.confirm_regime(raw, confirm_days=5)
+
+    assert "systemic" not in set(result)
+
+
+def test_confirm_regime_with_one_day_equals_raw():
+    raw = regimes(["normal", "systemic", "dispersion", "normal"])
+
+    result = indicators.confirm_regime(raw, confirm_days=1)
+
+    assert result.tolist() == raw.tolist()
+
+
+def test_compute_indicators_has_raw_and_confirmed_regime():
+    sp500 = make_prices([100, 101, 102, 103])
+    vix = make_prices([20, 21, 22, 23])
+    empty_vixeq = pd.DataFrame(columns=["open", "high", "low", "close"], dtype=float)
+
+    result = indicators.compute_indicators(sp500, vix, empty_vixeq, StrategyParams())
+
+    assert {"regime_raw", "regime"} <= set(result.columns)
 
 
 # --------------------------------------------------- compute_indicators
-
-
-def make_prices(closes, start="2024-01-01"):
-    close = series(closes, start)
-    return pd.DataFrame({"open": close, "high": close + 1, "low": close - 1, "close": close})
 
 
 def test_compute_indicators_columns_and_unknown_regime_without_vixeq():

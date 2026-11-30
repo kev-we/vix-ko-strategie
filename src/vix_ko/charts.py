@@ -7,15 +7,18 @@ from plotly.subplots import make_subplots
 from vix_ko.config import StrategyParams
 from vix_ko.indicators import REGIME_LABELS, REGIME_UNKNOWN
 
-# Farben je Regime (von ruhig/blau bis systemisch/rot)
+# Farben je Regime (systemisch/rot = Krise, dispersion/blau = Einzelwerte laufen auseinander)
 REGIME_COLORS = {
-    "concentration": "#4C78A8",
-    "normal": "#9DB4C0",
-    "elevated": "#F2C14E",
-    "dispersion": "#F28E2B",
     "systemic": "#D62728",
-    REGIME_UNKNOWN: "#DDDDDD",
+    "elevated": "#F28E2B",
+    "normal": "#B8C4CC",
+    "dispersion": "#4C78A8",
+    REGIME_UNKNOWN: "#EEEEEE",
 }
+
+# Farben im VIX-Chart: SMA bewusst in kräftigem Orange, damit sie sich vom VIX abhebt
+VIX_LINE_COLOR = "#1F77B4"
+VIX_SMA_COLOR = "#FF7F0E"
 
 # Wenn Open/High/Low fehlen oder der Zeitraum länger ist, Linie statt Kerzen zeichnen
 MAX_DAYS_FOR_CANDLESTICK = 400
@@ -117,10 +120,13 @@ def drawdown_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figur
 def vix_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figure:
     """VIX-Schlusskurs, SMA und Spike-Schwelle X."""
     figure = go.Figure()
-    figure.add_scatter(x=indicators.index, y=indicators["vix_close"], mode="lines", name="VIX")
+    figure.add_scatter(
+        x=indicators.index, y=indicators["vix_close"], mode="lines", name="VIX",
+        line=dict(color=VIX_LINE_COLOR, width=1.2),
+    )
     figure.add_scatter(
         x=indicators.index, y=indicators["vix_sma"], mode="lines",
-        name=f"SMA {params.vix_sma_days}", line=dict(width=1),
+        name=f"SMA {params.vix_sma_days}", line=dict(color=VIX_SMA_COLOR, width=2.2),
     )
     figure.add_hline(
         y=params.vix_spike_level, line=dict(dash="dash", color="#D62728", width=1),
@@ -135,7 +141,7 @@ def vix_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figure:
 
 
 def regime_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figure:
-    """Oben: z-Wert von VIXEQ/VIX mit Regime-Grenzen. Unten: Regime als Farbband."""
+    """Oben: z-Wert von VIXEQ/VIX mit Regime-Grenzen. Unten: bestätigtes Regime als Farbband."""
     figure = make_subplots(
         rows=2, cols=1, shared_xaxes=True, row_heights=[0.78, 0.22], vertical_spacing=0.04
     )
@@ -143,17 +149,15 @@ def regime_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figure:
         x=indicators.index, y=indicators["regime_z"], mode="lines", name="z-Wert",
         line=dict(color="#555555", width=1), row=1, col=1,
     )
-    # Jede Grenzlinie in der Farbe des Regimes, das darüber beginnt (concentration: darunter).
+    # Jede Grenzlinie in der Farbe des Regimes, das sie abgrenzt.
     # Beschriftungen abwechselnd links/rechts, damit sie sich nicht überlappen.
     boundaries = [
-        ("concentration", f"concentration < {params.regime_concentration_below:g}",
-         params.regime_concentration_below, "bottom left"),
-        ("elevated", f"elevated ≥ {params.regime_elevated_from:g}",
-         params.regime_elevated_from, "top right"),
+        ("systemic", f"systemic < {params.regime_systemic_below:g}",
+         params.regime_systemic_below, "bottom left"),
+        ("elevated", f"elevated < {params.regime_elevated_below:g}",
+         params.regime_elevated_below, "top right"),
         ("dispersion", f"dispersion ≥ {params.regime_dispersion_from:g}",
          params.regime_dispersion_from, "top left"),
-        ("systemic", f"systemic ≥ {params.regime_systemic_from:g}",
-         params.regime_systemic_from, "top right"),
     ]
     for regime, label, z_value, position in boundaries:
         figure.add_hline(
@@ -173,7 +177,10 @@ def regime_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figure:
         )
     figure.update_yaxes(visible=False, row=2, col=1)
     figure.update_layout(
-        title=f"Regime: z-Wert von VIXEQ/VIX ({params.regime_window_days} Tage)",
+        title=(
+            f"Regime: z-Wert von VIXEQ/VIX ({params.regime_window_days} Tage), "
+            f"Band = bestätigt nach {params.regime_confirm_days} Tagen"
+        ),
         height=CHART_HEIGHT + 80, margin=CHART_MARGIN, bargap=0, barmode="overlay",
         legend=dict(orientation="h", y=-0.12),
     )

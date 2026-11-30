@@ -90,11 +90,14 @@ class StrategyParams:
     regime_filter_entry: bool = False
     regime_window_days: int = 60  # Annahme
     regime_blocked_for_entry: tuple[str, ...] = ("dispersion",)  # Annahme
-    # Grenzen für den z-Wert. Nur 1.5 (systemic) stammt aus dem Regime Detector, Rest Annahmen.
-    regime_concentration_below: float = -1.0
-    regime_elevated_from: float = 0.5
-    regime_dispersion_from: float = 1.0
-    regime_systemic_from: float = 1.5
+    # Grenzen für den z-Wert von VIXEQ/VIX. In Krisen steigt die Korrelation der Einzelwerte,
+    # der Index-VIX steigt stärker als VIXEQ -> Verhältnis und z-Wert FALLEN (SPEC-Änderung 1).
+    # -1.5 entspricht der 1.5σ-Grenze des Regime Detectors (gespiegelt), Rest Annahmen.
+    regime_systemic_below: float = -1.5  # z < -1.5            -> systemic
+    regime_elevated_below: float = -1.0  # -1.5 <= z < -1.0    -> elevated
+    regime_dispersion_from: float = 1.0  # -1.0 <= z < 1.0 normal, z >= 1.0 -> dispersion
+    # Glättung: ein neues Regime gilt erst, wenn es so viele Handelstage in Folge besteht
+    regime_confirm_days: int = 5  # SPEC-Änderung 2; Annahme
 
     # --- KO-Zertifikat (SPEC 6)
     financing_rate: float = 0.0745  # p. a.; HSBC-Produktseite
@@ -104,7 +107,9 @@ class StrategyParams:
     exit_leverage_threshold: float = 2.0  # E1; Betreuer
     trailing_stop_pct: float = 0.10  # E2; Kaminski & Lo 2014
     exit_time_limit_months: int = 18  # E3; Betreuer
-    sideways_regimes: tuple[str, ...] = ("normal", "concentration")  # E3: "Seitwärts"; Annahme
+    # E3: nach exit_time_limit_months halten, solange das Regime in dieser Liste ist,
+    # sonst verkaufen (auch bei "unknown"). SPEC-Änderung 3; Annahme
+    exit_time_hold_regimes: tuple[str, ...] = ("systemic",)
 
     # --- Kosten und Steuern (SPEC 8)
     fee_per_order: float = 1.0  # USD; Betreuer
