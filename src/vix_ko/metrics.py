@@ -1,4 +1,4 @@
-"""Kennzahlen (SPEC 9.2). Bisher: XIRR, max. Drawdown, Sparplan-Kennzahlen."""
+"""Kennzahlen (SPEC 9.2): XIRR, max. Drawdown, Kennzahlen für Sparplan und Strategie."""
 
 from dataclasses import dataclass
 
@@ -7,6 +7,7 @@ import pandas as pd
 from scipy.optimize import brentq
 
 from vix_ko.baselines import SavingsPlanResult
+from vix_ko.strategy import EXIT_REASON_KNOCKOUT, StrategyResult
 
 DAYS_PER_YEAR = 365.0
 
@@ -57,15 +58,47 @@ class PortfolioMetrics:
     number_of_purchases: int
 
 
-def savings_plan_metrics(result: SavingsPlanResult) -> PortfolioMetrics:
-    final_value = float(result.daily["value"].iloc[-1])
-    total_invested = float(result.daily["invested"].iloc[-1])
+def portfolio_metrics(
+    daily: pd.DataFrame, cashflows: pd.Series, number_of_purchases: int
+) -> PortfolioMetrics:
+    """Gemeinsame Kennzahlen; daily braucht die Spalten value, invested und costs."""
+    final_value = float(daily["value"].iloc[-1])
+    total_invested = float(daily["invested"].iloc[-1])
     return PortfolioMetrics(
         final_value=final_value,
         total_invested=total_invested,
-        total_costs=float(result.daily["costs"].iloc[-1]),
+        total_costs=float(daily["costs"].iloc[-1]),
         profit=final_value - total_invested,
-        xirr=xirr(result.cashflows),
-        max_drawdown=max_drawdown(result.daily["value"]),
-        number_of_purchases=len(result.purchases),
+        xirr=xirr(cashflows),
+        max_drawdown=max_drawdown(daily["value"]),
+        number_of_purchases=number_of_purchases,
+    )
+
+
+def savings_plan_metrics(result: SavingsPlanResult) -> PortfolioMetrics:
+    return portfolio_metrics(result.daily, result.cashflows, len(result.purchases))
+
+
+@dataclass
+class StrategyMetrics:
+    """Kennzahlen der KO-Strategie: Depot-Kennzahlen plus Zyklen, Tranchen, KOs."""
+
+    portfolio: PortfolioMetrics
+    number_of_cycles: int
+    number_of_tranches: int
+    number_of_knockouts: int
+    cash_only_share: float  # Anteil der Handelstage ohne offene Tranche
+
+
+def strategy_metrics(result: StrategyResult) -> StrategyMetrics:
+    trades = result.trades
+    number_of_tranches = len(trades)
+    return StrategyMetrics(
+        portfolio=portfolio_metrics(result.daily, result.cashflows, number_of_tranches),
+        number_of_cycles=int((result.events["event"] == "Zyklus-Start").sum()),
+        number_of_tranches=number_of_tranches,
+        number_of_knockouts=(
+            int((trades["exit_reason"] == EXIT_REASON_KNOCKOUT).sum()) if number_of_tranches else 0
+        ),
+        cash_only_share=float((result.daily["open_tranches"] == 0).mean()),
     )

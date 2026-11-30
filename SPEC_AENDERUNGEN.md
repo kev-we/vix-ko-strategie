@@ -67,6 +67,25 @@ Manueller CSV-Upload bleibt als Fallback.
   Betrifft im Zeitraum 2014–2026 genau einen Kauftag (01.07.2019); wird in der UI angezeigt.
 - Max. Drawdown wird auf den Depotwert inkl. laufender Einzahlungen berechnet (wie SPEC 9.2).
 
+## 6. Backtest-Ablauf präzisiert (SPEC 5, 6, 7) – 30.11.2026
+
+Wo die SPEC die Reihenfolge innerhalb eines Tages offen lässt, gilt:
+
+1. Einzahlung am ersten Handelstag des Monats (vor allen Orders)
+2. Knock-out-Prüfung offener Tranchen (Tagestief ≤ Basispreis)
+3. Ausstiegsregeln (Phase 5: E4)
+4. Zyklus-Ende: keine offene Tranche und Tageshoch ≥ eingefrorenes Hoch
+5. Einstiege: Stufen nur der Reihe nach (Stufe k erst nach Stufe k−1, auch am selben Tag)
+6. Bewertung zum Schlusskurs
+
+- **Ausstiege vor Einstiegen:** Eine heute gekaufte Tranche wird nicht am selben Tag verkauft.
+- **KO-Prüfung am Kauftag:** vorsichtig – eine neue Tranche wird sofort mit dem Tagestief
+  geprüft (das Tief könnte nach dem Kauf gelegen haben). Entschieden 30.11.2026.
+- **Stufe ohne Cash:** Löst eine Stufe aus, obwohl kein Cash da ist, gilt sie als ausgelöst
+  (Auslösekurs zählt für B1), es entsteht aber keine Tranche; wird als Ereignis protokolliert.
+- **Endbewertung:** Offene Tranchen am letzten Tag zum Schlusskurs, ohne Verkaufskosten
+  (gleich wie der Sparplan, der ebenfalls nicht verkauft wird).
+
 ---
 
 ## Offene Fragen
@@ -75,7 +94,3 @@ Manueller CSV-Upload bleibt als Fallback.
   bedeutet `dispersion` jetzt „Einzelwerte laufen auseinander, Index ruhig“ (hoher z-Wert).
   Soll der Einstieg weiterhin in diesem Regime blockiert werden, oder eher in `systemic`?
   → vor Phase 6 klären.
-- **KO-Prüfung am Kauftag:** Das Tagestief des Kauftags kann vor oder nach dem Kauf liegen.
-  Aktuell (certificate.value_history und KO-Rechner) wird es vorsichtig mitgeprüft, d. h. ein
-  Kauf zur Stufen-Schwelle kann am selben Tag noch ausgeknockt werden, wenn das Tagestief weit
-  genug darunter liegt. Alternative: KO-Prüfung erst ab dem Folgetag. → vor Phase 5 klären.

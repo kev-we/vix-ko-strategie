@@ -96,6 +96,7 @@ def compute_indicators(
     auf die S&P-Handelstage gelegt; Tage ohne Regime-Daten bekommen "unknown".
     """
     indicators = pd.DataFrame(index=sp500.index)
+    indicators["open"] = sp500["open"]  # Ausführungskurs bei Kurslücken (Backtest)
     indicators["close"] = sp500["close"]
     indicators["high"] = sp500["high"]
     indicators["low"] = sp500["low"]

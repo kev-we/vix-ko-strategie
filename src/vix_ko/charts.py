@@ -240,3 +240,72 @@ def certificate_chart(history: pd.DataFrame, stake: float) -> go.Figure:
         legend=dict(orientation="h", y=-0.08),
     )
     return figure
+
+
+# Farben je Stufe (Kauf) und je Ausstiegsgrund (Verkauf)
+STAGE_COLORS = {1: "#9467BD", 2: "#E377C2", 3: "#8C564B"}
+EXIT_COLORS = {"E1": "#17BECF", "E2": "#BCBD22", "E3": "#7F7F7F", "E4": "#2CA02C", "KO": "#D62728"}
+
+
+def strategy_trades_chart(indicators: pd.DataFrame, daily: pd.DataFrame, trades: pd.DataFrame) -> go.Figure:
+    """S&P 500 mit eingefrorenem Hoch, Käufen (je Stufe) und Verkäufen (je Grund)."""
+    figure = go.Figure()
+    figure.add_scatter(
+        x=indicators.index, y=indicators["close"], mode="lines", name="S&P 500 Schluss",
+        line=dict(color="#1F77B4", width=1.2),
+    )
+    figure.add_scatter(
+        x=daily.index, y=daily["frozen_high"], mode="lines", name="Eingefrorenes Hoch (Zyklus)",
+        line=dict(color="#7F7F7F", dash="dot"), connectgaps=False,
+    )
+    if not trades.empty:
+        for stage, stage_trades in trades.groupby("stage"):
+            figure.add_scatter(
+                x=stage_trades["entry_date"], y=stage_trades["entry_price"], mode="markers",
+                name=f"Kauf Stufe {stage}",
+                marker=dict(symbol="triangle-up", size=12, color=STAGE_COLORS.get(stage, "black")),
+                customdata=stage_trades[["leverage", "cash_spent"]],
+                hovertemplate="Kauf Stufe " + str(stage)
+                + ": %{y:,.0f}<br>Hebel %{customdata[0]}x, Einsatz %{customdata[1]:,.0f} USD<extra></extra>",
+            )
+        closed = trades[trades["exit_reason"] != "offen"]
+        for reason, reason_trades in closed.groupby("exit_reason"):
+            is_knockout = reason == "KO"
+            figure.add_scatter(
+                x=reason_trades["exit_date"], y=reason_trades["exit_price"], mode="markers",
+                name="Knock-out" if is_knockout else f"Verkauf {reason}",
+                marker=dict(
+                    symbol="x" if is_knockout else "triangle-down", size=12,
+                    color=EXIT_COLORS.get(reason, "black"),
+                ),
+                hovertemplate=("Knock-out" if is_knockout else "Verkauf " + reason)
+                + ": %{y:,.0f}<extra></extra>",
+            )
+    figure.update_layout(
+        title="S&P 500 mit Käufen und Verkäufen der Strategie", height=CHART_HEIGHT + 60,
+        margin=CHART_MARGIN, hovermode="closest", legend=dict(orientation="h", y=-0.15),
+    )
+    return figure
+
+
+def equity_comparison_chart(strategy_daily: pd.DataFrame, savings_daily: pd.DataFrame) -> go.Figure:
+    """Depotwert: KO-Strategie gegenüber Sparplan und den Einzahlungen."""
+    figure = go.Figure()
+    figure.add_scatter(
+        x=strategy_daily.index, y=strategy_daily["invested"], mode="lines",
+        name="Einzahlungen (kumuliert)", line=dict(color="#7F7F7F", shape="hv", width=1.5),
+    )
+    figure.add_scatter(
+        x=savings_daily.index, y=savings_daily["value"], mode="lines", name="Sparplan ^SP500TR",
+        line=dict(color="#2CA02C", width=1.8),
+    )
+    figure.add_scatter(
+        x=strategy_daily.index, y=strategy_daily["value"], mode="lines", name="KO-Strategie",
+        line=dict(color="#9467BD", width=2.2),
+    )
+    figure.update_layout(
+        title="Depotwert: KO-Strategie vs. Sparplan (brutto)", height=CHART_HEIGHT,
+        margin=CHART_MARGIN, hovermode="x unified", yaxis_tickformat=",.0f", yaxis_title="USD",
+        legend=dict(orientation="h", y=-0.15),
+    )
+    return figure

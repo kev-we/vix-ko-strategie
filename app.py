@@ -1,6 +1,6 @@
 """Streamlit-Einstieg der VIX-KO-Strategie-App.
 
-Phase 4: Indikatoren, Sparplan-Backtest mit XIRR, KO-Zertifikat-Rechner, Datenbasis.
+Phase 5: Backtest-Kern (Stufen A/B1, Ausstieg E4), Sparplan, Indikatoren, Datenbasis.
 Starten mit:  streamlit run app.py
 """
 
@@ -13,6 +13,7 @@ import streamlit as st
 
 from vix_ko import baselines, charts, costs, data_loader, database, indicators, metrics
 from vix_ko.certificate import KnockOutCertificate, value_history
+from vix_ko.strategy import StrategyResult, run_backtest
 from vix_ko.config import TICKER_DESCRIPTIONS, DataSettings, StrategyParams
 
 settings = DataSettings()
@@ -65,6 +66,11 @@ def load_indicators(params: StrategyParams) -> pd.DataFrame:
 @st.cache_data
 def load_savings_plan(params: StrategyParams) -> baselines.SavingsPlanResult:
     return baselines.savings_plan(load_daily_prices("^SP500TR"), params)
+
+
+@st.cache_data
+def load_strategy(params: StrategyParams) -> StrategyResult:
+    return run_backtest(load_indicators(params), params)
 
 
 def run_update() -> list[data_loader.UpdateResult]:
@@ -128,6 +134,24 @@ stage_variant = st.sidebar.radio(
     help="B1: jede Stufe vom Auslösekurs der vorherigen (Beck). A: alle vom eingefrorenen Hoch.",
 )
 st.sidebar.caption(f"52W-Hoch-Fenster: {default_params.high_window_days} Handelstage (fest)")
+with st.sidebar.expander("Stufen anpassen"):
+    st.caption("Fall je Stufe in % und Anteil am vorhandenen Cash (Stufe 3 = 100 % = alles).")
+    stage_drops = []
+    tranche_shares = []
+    for stage_index in range(len(default_params.stage_drops)):
+        drop_column, share_column = st.columns(2)
+        stage_drops.append(
+            drop_column.number_input(
+                f"Stufe {stage_index + 1}: Fall %", 1.0, 90.0,
+                default_params.stage_drops[stage_index] * 100, step=1.0,
+            ) / 100
+        )
+        tranche_shares.append(
+            share_column.number_input(
+                f"Stufe {stage_index + 1}: Anteil %", 1.0, 100.0,
+                default_params.tranche_shares[stage_index] * 100, step=5.0,
+            ) / 100
+        )
 leverage_set_label = st.sidebar.radio(
     "Hebel je Stufe", list(LEVERAGE_SET_OPTIONS), horizontal=True,
     help="Stufe 1 / 2 / 3. 3/5/10 vom Betreuer, 3/4/6 als vorsichtigere Annahme.",
@@ -179,6 +203,8 @@ params = replace(
     monthly_savings=float(monthly_savings),
     fee_per_order=fee_per_order,
     stage_variant=stage_variant,
+    stage_drops=tuple(stage_drops),
+    tranche_shares=tuple(tranche_shares),
     leverage_set=LEVERAGE_SET_OPTIONS[leverage_set_label],
     financing_rate=financing_rate_percent / 100,
     vix_spike_level=vix_spike_level,
@@ -266,7 +292,95 @@ with indicator_tab:
 
 # --------------------------------------------------------------- Tab Backtest
 
+# Phase 5 kann noch keine VIX-/Regime-Filter und nur Ausstieg E4
+PHASE_5_OVERRIDES = dict(vix_filter="none", regime_filter_entry=False, exit_rules=("E4",))
+
 with backtest_tab:
+    st.subheader("KO-Strategie")
+    st.info(
+        "Phase 5 (Backtest-Kern): Stufen-Einstieg ohne VIX- und Regime-Filter, "
+        "Ausstieg nur E4 (eingefrorenes 52W-Hoch). VIX-Filter folgt in Phase 6, E1–E3 in Phase 7."
+    )
+    strategy_params = replace(params, **PHASE_5_OVERRIDES)
+    try:
+        strategy = load_strategy(strategy_params)
+        savings_for_comparison = load_savings_plan(strategy_params)
+    except ValueError as error:
+        st.info(str(error))
+    else:
+        strategy_result = metrics.strategy_metrics(strategy)
+        strategy_portfolio = strategy_result.portfolio
+        savings_portfolio = metrics.savings_plan_metrics(savings_for_comparison)
+
+        card_columns = st.columns(5)
+        card_columns[0].metric(
+            "Endwert brutto (USD)", f"{strategy_portfolio.final_value:,.0f}",
+            delta=f"{strategy_portfolio.final_value - savings_portfolio.final_value:,.0f} vs. Sparplan",
+        )
+        card_columns[1].metric(
+            "XIRR p. a.", f"{strategy_portfolio.xirr:.2%}",
+            delta=f"{(strategy_portfolio.xirr - savings_portfolio.xirr) * 100:+.2f} Pp. vs. Sparplan",
+        )
+        card_columns[2].metric(
+            "Max. Drawdown Depot", f"{strategy_portfolio.max_drawdown:.1%}",
+            help="Größter Rückgang des Depotwerts (Cash + Zertifikate). Am Anfang ist das Depot "
+            "klein, ein Crash in dieser Zeit wirkt prozentual stark.",
+        )
+        card_columns[3].metric(
+            "Zyklen / Tranchen / KOs",
+            f"{strategy_result.number_of_cycles} / {strategy_result.number_of_tranches} / "
+            f"{strategy_result.number_of_knockouts}",
+        )
+        card_columns[4].metric(
+            "Nur Cash", f"{strategy_result.cash_only_share:.0%}",
+            help="Anteil der Handelstage ohne offene Tranche (Kapital liegt nur als Cash vor).",
+        )
+
+        st.plotly_chart(
+            charts.equity_comparison_chart(strategy.daily, savings_for_comparison.daily),
+            use_container_width=True,
+        )
+        shown_indicators = load_indicators(strategy_params).loc[
+            strategy.daily.index[0] : strategy.daily.index[-1]
+        ]
+        st.plotly_chart(
+            charts.strategy_trades_chart(shown_indicators, strategy.daily, strategy.trades),
+            use_container_width=True,
+        )
+
+        st.markdown("**Trades**")
+        if strategy.trades.empty:
+            st.caption("Keine Trades im Zeitraum.")
+        else:
+            st.dataframe(
+                strategy.trades.rename(
+                    columns={
+                        "tranche": "Tranche", "cycle": "Zyklus", "stage": "Stufe",
+                        "leverage": "Hebel", "entry_date": "Kauf am", "entry_price": "Kaufkurs",
+                        "base_price_at_entry": "Basispreis", "cash_spent": "Einsatz",
+                        "exit_date": "Verkauf am", "exit_price": "Verkaufskurs",
+                        "proceeds": "Erlös", "open_value": "Wert (offen)", "profit": "Gewinn",
+                        "exit_reason": "Grund", "holding_days": "Haltedauer (Tage)",
+                    }
+                ).style.format(
+                    {
+                        "Kaufkurs": "{:,.2f}", "Basispreis": "{:,.2f}", "Einsatz": "{:,.0f}",
+                        "Verkaufskurs": "{:,.2f}", "Erlös": "{:,.0f}", "Wert (offen)": "{:,.0f}",
+                        "Gewinn": "{:,.0f}", "Kauf am": "{:%d.%m.%Y}", "Verkauf am": "{:%d.%m.%Y}",
+                    },
+                    na_rep="–",
+                ),
+                hide_index=True, use_container_width=True,
+            )
+        with st.expander("Zyklus-Ereignisse"):
+            st.dataframe(strategy.events, hide_index=True, use_container_width=True)
+        st.caption(
+            "Brutto, Steuern folgen in Phase 8. Offene Tranchen sind am letzten Tag zum "
+            "Schlusskurs bewertet (ohne Verkaufskosten). Cash ist unverzinst. Ein neuer Kauf "
+            "wird am Kauftag vorsichtig mit dem Tagestief auf Knock-out geprüft."
+        )
+
+    st.divider()
     st.subheader("Sparplan (Baseline)")
     st.caption(
         f"Am ersten Handelstag jedes Monats {params.monthly_savings:,.0f} USD in den S&P 500 "
