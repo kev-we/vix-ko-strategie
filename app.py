@@ -1,25 +1,24 @@
 """Streamlit-Einstieg der VIX-KO-Strategie-App.
 
-Phase 1: Daten laden, Verfügbarkeit prüfen, Rohcharts anzeigen.
+Phase 2: Indikatoren (52W-Hoch, Drawdown, VIX + SMA, Regime) und Datenbasis.
 Starten mit:  streamlit run app.py
 """
 
 from contextlib import closing
+from dataclasses import replace
+from datetime import date
 
 import pandas as pd
-import plotly.graph_objects as go
 import streamlit as st
 
-from vix_ko import data_loader, database
-from vix_ko.config import TICKER_DESCRIPTIONS, DataSettings
+from vix_ko import charts, data_loader, database, indicators
+from vix_ko.config import TICKER_DESCRIPTIONS, DataSettings, StrategyParams
 
 settings = DataSettings()
+default_params = StrategyParams()
 
 # Wie viele Kalendertage der Stundenchart zeigt
 HOURLY_CHART_DAYS = 10
-# Ab dieser Anzahl Tage wird statt Kerzen eine Linie gezeichnet (Kerzen werden sonst unlesbar).
-# Auch ohne Open/High/Low (z. B. Cboe-Daten mit nur Schlusskursen) wird eine Linie gezeichnet.
-MAX_DAYS_FOR_CANDLESTICK = 400
 
 st.set_page_config(page_title="VIX-KO-Strategie", layout="wide")
 
@@ -47,8 +46,16 @@ def load_availability() -> pd.DataFrame:
         return data_loader.check_availability(connection, settings)
 
 
+@st.cache_data
+def load_indicators(params: StrategyParams) -> pd.DataFrame:
+    """Indikatoren auf der GANZEN Historie (damit z. B. das 52W-Hoch am Zeitraum-Anfang stimmt)."""
+    return indicators.compute_indicators(
+        load_daily_prices("^GSPC"), load_daily_prices("^VIX"), load_daily_prices("^VIXEQ"), params
+    )
+
+
 def run_update() -> list[data_loader.UpdateResult]:
-    """Lädt neue Daten von Yahoo und leert danach den Zwischenspeicher."""
+    """Lädt neue Daten (Cboe + Yahoo) und leert danach den Zwischenspeicher."""
     with closing(database.connect(settings.database_path)) as connection:
         results = data_loader.update_all_prices(connection, settings)
     st.cache_data.clear()
@@ -68,7 +75,7 @@ def show_update_results(results: list[data_loader.UpdateResult]) -> None:
                 [
                     {
                         "Ticker": result.ticker,
-                        "Intervall": result.interval,
+                        "Quelle/Intervall": result.interval,
                         "Zeilen geschrieben": result.rows_written,
                         "Fehler": result.error_message or "",
                     }
@@ -79,134 +86,219 @@ def show_update_results(results: list[data_loader.UpdateResult]) -> None:
         )
 
 
-# -------------------------------------------------------------------- Charts
-
-
-def daily_price_chart(prices: pd.DataFrame, title: str) -> go.Figure:
-    has_full_ohlc = prices[["open", "high", "low"]].notna().all().all()
-    if has_full_ohlc and len(prices) <= MAX_DAYS_FOR_CANDLESTICK:
-        trace = go.Candlestick(
-            x=prices.index, open=prices["open"], high=prices["high"],
-            low=prices["low"], close=prices["close"], name="OHLC",
-        )
-    else:
-        trace = go.Scatter(x=prices.index, y=prices["close"], mode="lines", name="Schlusskurs")
-    figure = go.Figure(trace)
-    figure.update_layout(
-        title=title, height=450, xaxis_rangeslider_visible=True, margin=dict(t=50, b=20)
+def regime_thresholds_are_valid(params: StrategyParams) -> bool:
+    """Die Regime-Grenzen müssen von unten nach oben echt steigen."""
+    return (
+        params.regime_concentration_below
+        < params.regime_elevated_from
+        < params.regime_dispersion_from
+        < params.regime_systemic_from
     )
-    return figure
-
-
-def hourly_price_chart(prices: pd.DataFrame, title: str) -> go.Figure:
-    figure = go.Figure(
-        go.Candlestick(
-            x=prices.index, open=prices["open"], high=prices["high"],
-            low=prices["low"], close=prices["close"], name="OHLC",
-        )
-    )
-    figure.update_layout(
-        title=title, height=400, xaxis_rangeslider_visible=False, margin=dict(t=50, b=20),
-        # Wochenenden und Nachtstunden ausblenden, sonst entstehen große Lücken
-        xaxis_rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[16, 9.5], pattern="hour")],
-    )
-    return figure
 
 
 # ------------------------------------------------------------------- Sidebar
+# Jeder Regler startet beim Default aus StrategyParams. Am Ende wird daraus ein neuer
+# Parametersatz gebaut (replace = Kopie mit geänderten Feldern).
+
+st.sidebar.header("Parameter")
+
+st.sidebar.subheader("Zeitraum")
+period_start = st.sidebar.date_input(
+    "Start", value=default_params.backtest_start, min_value=date(1990, 1, 2), format="DD.MM.YYYY"
+)
+period_end = st.sidebar.date_input("Ende", value=date.today(), format="DD.MM.YYYY")
+
+st.sidebar.subheader("Einstieg")
+stage_variant = st.sidebar.radio(
+    "Stufen-Variante", ["B1", "A"], index=["B1", "A"].index(default_params.stage_variant),
+    horizontal=True,
+    help="B1: jede Stufe vom Auslösekurs der vorherigen (Beck). A: alle vom eingefrorenen Hoch.",
+)
+st.sidebar.caption(f"52W-Hoch-Fenster: {default_params.high_window_days} Handelstage (fest)")
+
+st.sidebar.subheader("VIX / Regime")
+vix_spike_level = st.sidebar.slider(
+    "VIX-Spike-Level X", 15.0, 60.0, default_params.vix_spike_level, step=1.0
+)
+vix_sma_days = st.sidebar.slider("VIX-SMA (Tage)", 3, 50, default_params.vix_sma_days)
+regime_window_days = st.sidebar.slider(
+    "Regime-Fenster (Tage)", 20, 250, default_params.regime_window_days
+)
+with st.sidebar.expander("Regime-Grenzen (z-Wert)"):
+    st.caption("Nur 1,5σ (systemic) stammt aus dem Regime Detector, die übrigen sind Annahmen.")
+    regime_concentration_below = st.number_input(
+        "concentration unter", value=default_params.regime_concentration_below, step=0.1
+    )
+    regime_elevated_from = st.number_input(
+        "elevated ab", value=default_params.regime_elevated_from, step=0.1
+    )
+    regime_dispersion_from = st.number_input(
+        "dispersion ab", value=default_params.regime_dispersion_from, step=0.1
+    )
+    regime_systemic_from = st.number_input(
+        "systemic ab", value=default_params.regime_systemic_from, step=0.1
+    )
+
+params = replace(
+    default_params,
+    backtest_start=period_start,
+    backtest_end=period_end,
+    stage_variant=stage_variant,
+    vix_spike_level=vix_spike_level,
+    vix_sma_days=vix_sma_days,
+    regime_window_days=regime_window_days,
+    regime_concentration_below=regime_concentration_below,
+    regime_elevated_from=regime_elevated_from,
+    regime_dispersion_from=regime_dispersion_from,
+    regime_systemic_from=regime_systemic_from,
+)
+if not regime_thresholds_are_valid(params):
+    st.sidebar.error("Regime-Grenzen müssen aufsteigend sein – Defaults werden verwendet.")
+    params = replace(
+        params,
+        regime_concentration_below=default_params.regime_concentration_below,
+        regime_elevated_from=default_params.regime_elevated_from,
+        regime_dispersion_from=default_params.regime_dispersion_from,
+        regime_systemic_from=default_params.regime_systemic_from,
+    )
 
 st.sidebar.header("Daten")
 update_clicked = st.sidebar.button("Daten aktualisieren", use_container_width=True)
-
-st.sidebar.subheader("CSV-Import (Fallback)")
-st.sidebar.caption(
-    "Die VIXEQ-Historie wird bei „Daten aktualisieren“ automatisch von Cboe geladen. "
-    "Falls das nicht klappt: CSV von der Cboe-Website hier hochladen "
-    "(Spalten DATE,VIXEQ oder DATE,OPEN,HIGH,LOW,CLOSE)."
-)
-csv_ticker = st.sidebar.selectbox("Ticker für CSV", settings.csv_import_tickers)
-csv_file = st.sidebar.file_uploader("CSV-Datei", type="csv")
-if csv_file is not None and st.sidebar.button("CSV importieren", use_container_width=True):
-    try:
-        with closing(database.connect(settings.database_path)) as connection:
-            imported_rows = data_loader.import_cboe_csv(connection, csv_ticker, csv_file)
-        st.cache_data.clear()
-        st.sidebar.success(f"{imported_rows} Zeilen für {csv_ticker} importiert.")
-    except ValueError as error:
-        st.sidebar.error(f"CSV konnte nicht gelesen werden: {error}")
 
 
 # ---------------------------------------------------------------- Hauptseite
 
 st.title("VIX-KO-Strategie")
-st.caption("Phase 1: Datenbasis – Download, Verfügbarkeit, Rohdaten")
 
 availability = load_availability()
 database_is_empty = availability["row_count"].sum() == 0
 
 if update_clicked or database_is_empty:
     spinner_text = (
-        "Erster Start: lade komplette Historie von Yahoo Finance …"
+        "Erster Start: lade komplette Historie (Yahoo Finance und Cboe) …"
         if database_is_empty
-        else "Lade neue Daten von Yahoo Finance …"
+        else "Lade neue Daten …"
     )
     with st.spinner(spinner_text):
         update_results = run_update()
     show_update_results(update_results)
     availability = load_availability()
 
-# --- Verfügbarkeit
-st.header("Datenverfügbarkeit")
-availability_table = pd.DataFrame(
-    {
-        "Ticker": availability["ticker"],
-        "Inhalt": availability["ticker"].map(TICKER_DESCRIPTIONS),
-        "Erster Tag": availability["first_date"].dt.date,
-        "Letzter Tag": availability["last_date"].dt.date,
-        "Handelstage": availability["row_count"],
-        f"Ab {settings.required_history_start:%d.%m.%Y} vorhanden": availability[
-            "covers_required_start"
-        ].map({True: "ja", False: "nein"}),
-    }
-)
-st.dataframe(availability_table, hide_index=True, use_container_width=True)
+indicator_tab, data_tab = st.tabs(["Indikatoren", "Daten"])
 
-for row in availability.itertuples():
-    if not row.covers_required_start:
-        st.warning(
-            f"**{row.ticker}** reicht nicht bis {settings.required_history_start:%d.%m.%Y} zurück "
-            f"({row.row_count} Handelstage in der Datenbank). Funktionen, die {row.ticker} "
-            "brauchen, sind für frühere Zeiträume nicht verfügbar. Abhilfe: CSV-Import in der Sidebar."
-        )
 
-# --- Rohcharts Tagesdaten
-st.header("Rohdaten (Tageskurse)")
-ticker_tabs = st.tabs(list(settings.daily_tickers))
-for tab, ticker in zip(ticker_tabs, settings.daily_tickers):
-    with tab:
-        prices = load_daily_prices(ticker)
-        if prices.empty:
-            st.info(f"Keine Daten für {ticker}.")
-            continue
-        st.plotly_chart(
-            daily_price_chart(prices, f"{ticker} – {TICKER_DESCRIPTIONS[ticker]}"),
-            use_container_width=True,
-        )
+# ------------------------------------------------------------ Tab Indikatoren
 
-# --- Stundenchart
-st.header(f"Stundenkurse (letzte {HOURLY_CHART_DAYS} Tage)")
-hourly_columns = st.columns(len(settings.hourly_tickers))
-for column, ticker in zip(hourly_columns, settings.hourly_tickers):
-    with column:
-        hourly_prices = load_hourly_prices(ticker)
-        if hourly_prices.empty:
-            st.info(f"Keine Stundendaten für {ticker}.")
-            continue
-        # Für die Anzeige in New-Yorker Börsenzeit umrechnen
-        hourly_prices.index = hourly_prices.index.tz_convert("America/New_York")
-        chart_start = hourly_prices.index.max() - pd.Timedelta(days=HOURLY_CHART_DAYS)
-        st.plotly_chart(
-            hourly_price_chart(hourly_prices[hourly_prices.index >= chart_start], ticker),
-            use_container_width=True,
+with indicator_tab:
+    all_indicators = load_indicators(params)
+    shown = all_indicators.loc[pd.Timestamp(params.backtest_start) : pd.Timestamp(params.backtest_end)]
+
+    if shown.empty:
+        st.info("Im gewählten Zeitraum liegen keine Daten vor.")
+    else:
+        latest_day = shown.index[-1]
+        latest = shown.iloc[-1]
+        st.subheader(f"Stand {latest_day:%d.%m.%Y}")
+        metric_columns = st.columns(6)
+        metric_columns[0].metric("S&P 500", f"{latest['close']:,.2f}")
+        metric_columns[1].metric("52W-Hoch", f"{latest['rolling_high']:,.2f}")
+        metric_columns[2].metric("Drawdown (Schluss)", f"{latest['drawdown_close']:.1%}")
+        metric_columns[3].metric("VIX", f"{latest['vix_close']:.2f}")
+        metric_columns[4].metric(f"VIX-SMA {params.vix_sma_days}", f"{latest['vix_sma']:.2f}")
+        metric_columns[5].metric("Regime", latest["regime"])
+
+        unknown_regime_days = int((shown["regime"] == indicators.REGIME_UNKNOWN).sum())
+        if unknown_regime_days:
+            st.info(
+                f"An {unknown_regime_days} Handelstagen im Zeitraum ist das Regime „unknown“: "
+                "VIXEQ-Daten gibt es erst ab 19.06.2014, danach braucht das Regime-Fenster "
+                f"{params.regime_window_days} Tage Vorlauf. Der Regime-Filter wird dort übersprungen."
+            )
+
+        st.plotly_chart(charts.sp500_with_high_chart(shown, params), use_container_width=True)
+        st.plotly_chart(charts.drawdown_chart(shown, params), use_container_width=True)
+        st.caption(
+            "Das 52W-Hoch an Tag t nutzt nur die Tageshochs bis t-1 (kein Blick in die Zukunft). "
+            "Die Stufen lösen später über das Tagestief aus, daher sind beide Linien eingezeichnet. "
+            "Die Stufen-Linien dienen nur der Orientierung: Im Backtest werden Stufe 2 und 3 vom "
+            "eingefrorenen Hoch (A) bzw. vom Auslösekurs der Vorstufe (B1) gemessen."
         )
-st.caption("Uhrzeiten in New-Yorker Börsenzeit (ET). Stundendaten nur für die Live-Ansicht, nicht für den Backtest.")
+        st.plotly_chart(charts.vix_chart(shown, params), use_container_width=True)
+        st.plotly_chart(charts.regime_chart(shown, params), use_container_width=True)
+
+
+# ------------------------------------------------------------------ Tab Daten
+
+with data_tab:
+    st.header("Datenverfügbarkeit")
+    availability_table = pd.DataFrame(
+        {
+            "Ticker": availability["ticker"],
+            "Inhalt": availability["ticker"].map(TICKER_DESCRIPTIONS),
+            "Erster Tag": availability["first_date"].dt.date,
+            "Letzter Tag": availability["last_date"].dt.date,
+            "Handelstage": availability["row_count"],
+            f"Ab {settings.required_history_start:%d.%m.%Y} vorhanden": availability[
+                "covers_required_start"
+            ].map({True: "ja", False: "nein"}),
+        }
+    )
+    st.dataframe(availability_table, hide_index=True, use_container_width=True)
+
+    for row in availability.itertuples():
+        if not row.covers_required_start:
+            st.warning(
+                f"**{row.ticker}** reicht nicht bis {settings.required_history_start:%d.%m.%Y} "
+                f"zurück ({row.row_count} Handelstage in der Datenbank). Funktionen, die "
+                f"{row.ticker} brauchen, sind für frühere Zeiträume nicht verfügbar."
+            )
+
+    with st.expander("CSV-Import (Fallback)"):
+        st.caption(
+            "Die VIXEQ-Historie wird bei „Daten aktualisieren“ automatisch von Cboe geladen. "
+            "Falls das nicht klappt: CSV von der Cboe-Website hier hochladen "
+            "(Spalten DATE,VIXEQ oder DATE,OPEN,HIGH,LOW,CLOSE)."
+        )
+        csv_ticker = st.selectbox("Ticker für CSV", settings.csv_import_tickers)
+        csv_file = st.file_uploader("CSV-Datei", type="csv")
+        if csv_file is not None and st.button("CSV importieren"):
+            try:
+                with closing(database.connect(settings.database_path)) as connection:
+                    imported_rows = data_loader.import_cboe_csv(connection, csv_ticker, csv_file)
+                st.cache_data.clear()
+                st.success(f"{imported_rows} Zeilen für {csv_ticker} importiert.")
+            except ValueError as error:
+                st.error(f"CSV konnte nicht gelesen werden: {error}")
+
+    st.header("Rohdaten (Tageskurse)")
+    ticker_tabs = st.tabs(list(settings.daily_tickers))
+    for tab, ticker in zip(ticker_tabs, settings.daily_tickers):
+        with tab:
+            prices = load_daily_prices(ticker)
+            if prices.empty:
+                st.info(f"Keine Daten für {ticker}.")
+                continue
+            st.plotly_chart(
+                charts.daily_price_chart(prices, f"{ticker} – {TICKER_DESCRIPTIONS[ticker]}"),
+                use_container_width=True,
+            )
+
+    st.header(f"Stundenkurse (letzte {HOURLY_CHART_DAYS} Tage)")
+    hourly_columns = st.columns(len(settings.hourly_tickers))
+    for column, ticker in zip(hourly_columns, settings.hourly_tickers):
+        with column:
+            hourly_prices = load_hourly_prices(ticker)
+            if hourly_prices.empty:
+                st.info(f"Keine Stundendaten für {ticker}.")
+                continue
+            # Für die Anzeige in New-Yorker Börsenzeit umrechnen
+            hourly_prices.index = hourly_prices.index.tz_convert("America/New_York")
+            chart_start = hourly_prices.index.max() - pd.Timedelta(days=HOURLY_CHART_DAYS)
+            st.plotly_chart(
+                charts.hourly_price_chart(hourly_prices[hourly_prices.index >= chart_start], ticker),
+                use_container_width=True,
+            )
+    st.caption(
+        "Uhrzeiten in New-Yorker Börsenzeit (ET). Stundendaten nur für die Live-Ansicht, "
+        "nicht für den Backtest."
+    )

@@ -1,0 +1,180 @@
+"""Plotly-Charts für die App. Jede Funktion bekommt fertige Daten und gibt eine Figur zurück."""
+
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+from vix_ko.config import StrategyParams
+from vix_ko.indicators import REGIME_LABELS, REGIME_UNKNOWN
+
+# Farben je Regime (von ruhig/blau bis systemisch/rot)
+REGIME_COLORS = {
+    "concentration": "#4C78A8",
+    "normal": "#9DB4C0",
+    "elevated": "#F2C14E",
+    "dispersion": "#F28E2B",
+    "systemic": "#D62728",
+    REGIME_UNKNOWN: "#DDDDDD",
+}
+
+# Wenn Open/High/Low fehlen oder der Zeitraum länger ist, Linie statt Kerzen zeichnen
+MAX_DAYS_FOR_CANDLESTICK = 400
+
+CHART_HEIGHT = 420
+CHART_MARGIN = dict(t=50, b=20, l=10, r=10)
+
+
+def stage_drawdown_levels(params: StrategyParams) -> list[float]:
+    """Stufen-Schwellen als Abstand zum Hoch, zur Orientierung im Drawdown-Chart.
+
+    Variante A: alle vom (eingefrorenen) Hoch -> -10 / -20 / -30 %
+    Variante B1: jede Stufe vom Kurs der vorherigen -> kumuliert ca. -10 / -28 / -50 %
+    """
+    if params.stage_variant == "A":
+        return [-drop for drop in params.stage_drops]
+    levels = []
+    remaining = 1.0
+    for drop in params.stage_drops:
+        remaining *= 1 - drop
+        levels.append(remaining - 1)
+    return levels
+
+
+def daily_price_chart(prices: pd.DataFrame, title: str) -> go.Figure:
+    """Rohdaten: Kerzen bei kurzen Zeiträumen mit vollständigen OHLC-Daten, sonst Linie."""
+    has_full_ohlc = prices[["open", "high", "low"]].notna().all().all()
+    if has_full_ohlc and len(prices) <= MAX_DAYS_FOR_CANDLESTICK:
+        trace = go.Candlestick(
+            x=prices.index, open=prices["open"], high=prices["high"],
+            low=prices["low"], close=prices["close"], name="OHLC",
+        )
+    else:
+        trace = go.Scatter(x=prices.index, y=prices["close"], mode="lines", name="Schlusskurs")
+    figure = go.Figure(trace)
+    figure.update_layout(
+        title=title, height=CHART_HEIGHT, xaxis_rangeslider_visible=True, margin=CHART_MARGIN
+    )
+    return figure
+
+
+def hourly_price_chart(prices: pd.DataFrame, title: str) -> go.Figure:
+    """Stundenkerzen; Wochenenden und Nachtstunden werden ausgeblendet."""
+    figure = go.Figure(
+        go.Candlestick(
+            x=prices.index, open=prices["open"], high=prices["high"],
+            low=prices["low"], close=prices["close"], name="OHLC",
+        )
+    )
+    figure.update_layout(
+        title=title, height=CHART_HEIGHT, xaxis_rangeslider_visible=False, margin=CHART_MARGIN,
+        xaxis_rangebreaks=[dict(bounds=["sat", "mon"]), dict(bounds=[16, 9.5], pattern="hour")],
+    )
+    return figure
+
+
+def sp500_with_high_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figure:
+    """S&P 500 Schlusskurs und rollierendes 52W-Hoch."""
+    figure = go.Figure()
+    figure.add_scatter(
+        x=indicators.index, y=indicators["close"], mode="lines", name="S&P 500 Schluss"
+    )
+    figure.add_scatter(
+        x=indicators.index, y=indicators["rolling_high"], mode="lines",
+        name=f"52W-Hoch ({params.high_window_days} Tage, ohne heute)",
+        line=dict(dash="dot", shape="hv"),  # "hv" = Treppenlinie, das Hoch springt
+    )
+    figure.update_layout(
+        title="S&P 500 und 52W-Hoch", height=CHART_HEIGHT, margin=CHART_MARGIN,
+        hovermode="x unified", legend=dict(orientation="h", y=-0.15),
+    )
+    return figure
+
+
+def drawdown_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figure:
+    """Abstand zum 52W-Hoch (Schluss und Tagestief) mit Stufen-Schwellen zur Orientierung."""
+    figure = go.Figure()
+    figure.add_scatter(
+        x=indicators.index, y=indicators["drawdown_low"], mode="lines", name="Tagestief",
+        line=dict(width=1, color="#F28E2B"),
+    )
+    figure.add_scatter(
+        x=indicators.index, y=indicators["drawdown_close"], mode="lines", name="Schlusskurs",
+        line=dict(color="#1F77B4"),
+    )
+    for stage_number, level in enumerate(stage_drawdown_levels(params), start=1):
+        figure.add_hline(
+            y=level, line=dict(dash="dash", color="grey", width=1),
+            annotation_text=f"Stufe {stage_number} ({level:.0%})", annotation_position="bottom left",
+        )
+    figure.update_layout(
+        title=f"Drawdown zum 52W-Hoch (Stufen-Linien: Variante {params.stage_variant}, Orientierung)",
+        height=CHART_HEIGHT, margin=CHART_MARGIN, hovermode="x unified",
+        yaxis_tickformat=".0%", legend=dict(orientation="h", y=-0.15),
+    )
+    return figure
+
+
+def vix_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figure:
+    """VIX-Schlusskurs, SMA und Spike-Schwelle X."""
+    figure = go.Figure()
+    figure.add_scatter(x=indicators.index, y=indicators["vix_close"], mode="lines", name="VIX")
+    figure.add_scatter(
+        x=indicators.index, y=indicators["vix_sma"], mode="lines",
+        name=f"SMA {params.vix_sma_days}", line=dict(width=1),
+    )
+    figure.add_hline(
+        y=params.vix_spike_level, line=dict(dash="dash", color="#D62728", width=1),
+        annotation_text=f"Spike-Level X = {params.vix_spike_level:g}",
+        annotation_position="top left",
+    )
+    figure.update_layout(
+        title="VIX mit gleitendem Durchschnitt", height=CHART_HEIGHT, margin=CHART_MARGIN,
+        hovermode="x unified", legend=dict(orientation="h", y=-0.15),
+    )
+    return figure
+
+
+def regime_chart(indicators: pd.DataFrame, params: StrategyParams) -> go.Figure:
+    """Oben: z-Wert von VIXEQ/VIX mit Regime-Grenzen. Unten: Regime als Farbband."""
+    figure = make_subplots(
+        rows=2, cols=1, shared_xaxes=True, row_heights=[0.78, 0.22], vertical_spacing=0.04
+    )
+    figure.add_scatter(
+        x=indicators.index, y=indicators["regime_z"], mode="lines", name="z-Wert",
+        line=dict(color="#555555", width=1), row=1, col=1,
+    )
+    # Jede Grenzlinie in der Farbe des Regimes, das darüber beginnt (concentration: darunter).
+    # Beschriftungen abwechselnd links/rechts, damit sie sich nicht überlappen.
+    boundaries = [
+        ("concentration", f"concentration < {params.regime_concentration_below:g}",
+         params.regime_concentration_below, "bottom left"),
+        ("elevated", f"elevated ≥ {params.regime_elevated_from:g}",
+         params.regime_elevated_from, "top right"),
+        ("dispersion", f"dispersion ≥ {params.regime_dispersion_from:g}",
+         params.regime_dispersion_from, "top left"),
+        ("systemic", f"systemic ≥ {params.regime_systemic_from:g}",
+         params.regime_systemic_from, "top right"),
+    ]
+    for regime, label, z_value, position in boundaries:
+        figure.add_hline(
+            y=z_value, line=dict(dash="dash", color=REGIME_COLORS[regime], width=1.5),
+            row=1, col=1, annotation_text=label, annotation_position=position,
+            annotation_font=dict(size=11, color=REGIME_COLORS[regime]),
+            annotation_bgcolor="rgba(255,255,255,0.8)",
+        )
+
+    # Farbband: für jedes Regime eine eigene Balken-Spur, damit die Legende die Farben erklärt
+    for regime in (*REGIME_LABELS, REGIME_UNKNOWN):
+        regime_days = indicators.index[indicators["regime"] == regime]
+        figure.add_bar(
+            x=regime_days, y=[1] * len(regime_days), name=regime,
+            marker=dict(color=REGIME_COLORS[regime], line=dict(width=0)),
+            hovertemplate="%{x|%d.%m.%Y}: " + regime + "<extra></extra>", row=2, col=1,
+        )
+    figure.update_yaxes(visible=False, row=2, col=1)
+    figure.update_layout(
+        title=f"Regime: z-Wert von VIXEQ/VIX ({params.regime_window_days} Tage)",
+        height=CHART_HEIGHT + 80, margin=CHART_MARGIN, bargap=0, barmode="overlay",
+        legend=dict(orientation="h", y=-0.12),
+    )
+    return figure
