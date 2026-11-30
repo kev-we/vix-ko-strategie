@@ -75,3 +75,7 @@ Manueller CSV-Upload bleibt als Fallback.
   bedeutet `dispersion` jetzt „Einzelwerte laufen auseinander, Index ruhig“ (hoher z-Wert).
   Soll der Einstieg weiterhin in diesem Regime blockiert werden, oder eher in `systemic`?
   → vor Phase 6 klären.
+- **KO-Prüfung am Kauftag:** Das Tagestief des Kauftags kann vor oder nach dem Kauf liegen.
+  Aktuell (certificate.value_history und KO-Rechner) wird es vorsichtig mitgeprüft, d. h. ein
+  Kauf zur Stufen-Schwelle kann am selben Tag noch ausgeknockt werden, wenn das Tagestief weit
+  genug darunter liegt. Alternative: KO-Prüfung erst ab dem Folgetag. → vor Phase 5 klären.

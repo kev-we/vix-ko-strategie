@@ -1,6 +1,6 @@
 """Streamlit-Einstieg der VIX-KO-Strategie-App.
 
-Phase 3: Indikatoren, Sparplan-Backtest mit XIRR, Datenbasis.
+Phase 4: Indikatoren, Sparplan-Backtest mit XIRR, KO-Zertifikat-Rechner, Datenbasis.
 Starten mit:  streamlit run app.py
 """
 
@@ -11,7 +11,8 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
-from vix_ko import baselines, charts, data_loader, database, indicators, metrics
+from vix_ko import baselines, charts, costs, data_loader, database, indicators, metrics
+from vix_ko.certificate import KnockOutCertificate, value_history
 from vix_ko.config import TICKER_DESCRIPTIONS, DataSettings, StrategyParams
 
 settings = DataSettings()
@@ -19,6 +20,13 @@ default_params = StrategyParams()
 
 # Wie viele Kalendertage der Stundenchart zeigt
 HOURLY_CHART_DAYS = 10
+
+# Wählbare Hebel-Sets (SPEC 3: [3,5,10] Betreuer, [3,4,6] Annahme)
+LEVERAGE_SET_OPTIONS = {"3 / 5 / 10": (3, 5, 10), "3 / 4 / 6": (3, 4, 6)}
+
+# Voreinstellungen für den KO-Zertifikat-Rechner (Corona: Stufe 2 bei Variante A)
+CALCULATOR_DEFAULT_ENTRY = date(2020, 3, 11)
+CALCULATOR_DEFAULT_STAKE = 1000.0
 
 st.set_page_config(page_title="VIX-KO-Strategie", layout="wide")
 
@@ -120,6 +128,16 @@ stage_variant = st.sidebar.radio(
     help="B1: jede Stufe vom Auslösekurs der vorherigen (Beck). A: alle vom eingefrorenen Hoch.",
 )
 st.sidebar.caption(f"52W-Hoch-Fenster: {default_params.high_window_days} Handelstage (fest)")
+leverage_set_label = st.sidebar.radio(
+    "Hebel je Stufe", list(LEVERAGE_SET_OPTIONS), horizontal=True,
+    help="Stufe 1 / 2 / 3. 3/5/10 vom Betreuer, 3/4/6 als vorsichtigere Annahme.",
+)
+
+st.sidebar.subheader("KO-Zertifikat")
+financing_rate_percent = st.sidebar.slider(
+    "Finanzierungssatz p. a. (%)", 0.0, 15.0, default_params.financing_rate * 100, step=0.05,
+    help="Der Basispreis steigt täglich um diesen Satz (HSBC-Produktseite: 7,45 %).",
+)
 
 st.sidebar.subheader("VIX / Regime")
 vix_spike_level = st.sidebar.slider(
@@ -161,6 +179,8 @@ params = replace(
     monthly_savings=float(monthly_savings),
     fee_per_order=fee_per_order,
     stage_variant=stage_variant,
+    leverage_set=LEVERAGE_SET_OPTIONS[leverage_set_label],
+    financing_rate=financing_rate_percent / 100,
     vix_spike_level=vix_spike_level,
     vix_sma_days=vix_sma_days,
     regime_window_days=regime_window_days,
@@ -311,6 +331,71 @@ with backtest_tab:
                     }
                 ),
                 use_container_width=True,
+            )
+
+
+    # ------------------------------------------------- KO-Zertifikat-Rechner
+    with st.expander("KO-Zertifikat-Rechner (Modell aus SPEC 6 ausprobieren)"):
+        st.caption(
+            "Kauf eines Turbo-Long-Zertifikats auf den S&P 500 zum Eröffnungskurs des gewählten "
+            "Tages. Basispreis = Kaufkurs · (1 − 1/Hebel), steigt täglich mit dem "
+            "Finanzierungssatz. Knock-out, sobald das Tagestief den Basispreis erreicht."
+        )
+        input_columns = st.columns(3)
+        calculator_entry = input_columns[0].date_input(
+            "Kaufdatum", value=CALCULATOR_DEFAULT_ENTRY, min_value=date(1990, 1, 2),
+            format="DD.MM.YYYY",
+        )
+        calculator_leverage = input_columns[1].selectbox("Hebel", params.leverage_set)
+        calculator_stake = input_columns[2].number_input(
+            "Einsatz (USD)", min_value=10.0, value=CALCULATOR_DEFAULT_STAKE, step=100.0
+        )
+
+        sp500_prices = load_daily_prices("^GSPC").loc[
+            pd.Timestamp(calculator_entry) : pd.Timestamp(params.backtest_end)
+        ]
+        if sp500_prices.empty:
+            st.info("Keine S&P-500-Kurse ab diesem Datum.")
+        else:
+            entry_day = sp500_prices.index[0]
+            purchase = costs.buy_with_cash(calculator_stake, params)
+            certificate = KnockOutCertificate.buy(
+                entry_day, sp500_prices.at[entry_day, "open"], calculator_leverage,
+                purchase.order_volume, params.financing_rate,
+            )
+            history = value_history(certificate, sp500_prices)
+            last_day = history.index[-1]
+
+            result_columns = st.columns(5)
+            result_columns[0].metric(
+                "Kaufkurs (Open)", f"{certificate.entry_price:,.2f}",
+                help=f"Erster Handelstag ab Kaufdatum: {entry_day:%d.%m.%Y}",
+            )
+            result_columns[1].metric(
+                "Basispreis beim Kauf", f"{certificate.initial_base_price:,.2f}",
+                help=f"Knock-out bei {-1 / calculator_leverage:.1%} vom Kaufkurs",
+            )
+            result_columns[2].metric(
+                "Knock-out",
+                f"{certificate.knockout_date:%d.%m.%Y}" if certificate.is_knocked_out else "nein",
+            )
+            result_columns[3].metric(
+                f"Wert am {last_day:%d.%m.%Y}", f"{history['value'].iloc[-1]:,.0f}",
+                delta=f"{history['value'].iloc[-1] / calculator_stake - 1:.0%} auf Einsatz",
+            )
+            final_leverage = history["effective_leverage"].iloc[-1]
+            result_columns[4].metric(
+                "Effektiver Hebel heute", "–" if certificate.is_knocked_out else f"{final_leverage:.2f}"
+            )
+            st.plotly_chart(
+                charts.certificate_chart(history, calculator_stake), use_container_width=True
+            )
+            closest_distance = (sp500_prices["low"] / history["base_price"] - 1).min()
+            st.caption(
+                f"Einsatz {calculator_stake:,.0f} USD, davon {purchase.total_costs:.2f} USD Kosten "
+                f"(Gebühr + Spread). Engster Abstand Tagestief zu Basispreis: "
+                f"{closest_distance:+.1%}. Am Kauftag wird das Tagestief mitgeprüft "
+                "(vorsichtig: der Kurs könnte nach dem Kauf noch so tief gefallen sein)."
             )
 
 

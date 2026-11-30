@@ -205,3 +205,38 @@ def savings_plan_chart(daily: pd.DataFrame) -> go.Figure:
         yaxis_title="USD", legend=dict(orientation="h", y=-0.15),
     )
     return figure
+
+
+def certificate_chart(history: pd.DataFrame, stake: float) -> go.Figure:
+    """Oben: S&P 500 und Basispreis (mit KO-Marker). Unten: Wert des Zertifikats."""
+    figure = make_subplots(
+        rows=2, cols=1, shared_xaxes=True, row_heights=[0.55, 0.45], vertical_spacing=0.06,
+        subplot_titles=("S&P 500 und Basispreis (= KO-Barriere)", "Wert des Zertifikats (USD)"),
+    )
+    figure.add_scatter(
+        x=history.index, y=history["underlying_close"], mode="lines", name="S&P 500 Schluss",
+        line=dict(color="#1F77B4"), row=1, col=1,
+    )
+    figure.add_scatter(
+        x=history.index, y=history["base_price"], mode="lines", name="Basispreis",
+        line=dict(color="#D62728", dash="dash"), row=1, col=1,
+    )
+    knockout_days = history.index[history["knocked_out_today"]]
+    if len(knockout_days):
+        figure.add_scatter(
+            x=knockout_days, y=history.loc[knockout_days, "base_price"], mode="markers",
+            name="Knock-out", marker=dict(color="#D62728", size=12, symbol="x"), row=1, col=1,
+        )
+    figure.add_scatter(
+        x=history.index, y=history["value"], mode="lines", name="Zertifikatwert",
+        line=dict(color="#2CA02C", width=2), row=2, col=1,
+    )
+    figure.add_hline(
+        y=stake, line=dict(dash="dot", color="grey", width=1), row=2, col=1,
+        annotation_text="Einsatz", annotation_position="bottom left",
+    )
+    figure.update_layout(
+        height=CHART_HEIGHT + 160, margin=CHART_MARGIN, hovermode="x unified",
+        legend=dict(orientation="h", y=-0.08),
+    )
+    return figure
